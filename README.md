@@ -72,7 +72,7 @@ assert!(VerifyingKey::<MlDsa65>::verify_encoded(
 
 ## Benchmarks
 
-Full methodology, baseline-vs-post-merge deltas, primitive microbenchmarks, and raw JSON references are documented in [`BENCHMARK_REPORT.md`](BENCHMARK_REPORT.md). All ratios below are `other / fast` (>1.00× means `fast-ml-dsa` is faster).
+All ratios below are `other / fast` (>1.00× means `fast-ml-dsa` is faster).
 
 All 4 engines (`fast-ml-dsa`, PQCA `mldsa-native v2.1.0`, `libcrux-ml-dsa 0.0.13`, and `ml-dsa 0.1.3`) passed **64/64 byte-for-byte parity** on `pk`, `sk`, deterministic `sig`, and verification across ML-DSA-44, ML-DSA-65, and ML-DSA-87 on both Linux hosts.
 
@@ -111,11 +111,11 @@ Zero-steal bare-metal benchmark of commit `1d5e2b4` pinned to CPU 0 (`Intel Core
 | ML-DSA-87 | `sign_cold_expanded` | **141.31 µs** | 128.19 µs | 0.91× | 216.83 µs | 1.53× | 804.49 µs | 5.69× |
 | ML-DSA-87 | `verify_cold_wire` | **68.64 µs** | 57.43 µs | 0.84× | 102.16 µs | 1.49× | 234.40 µs | 3.41× |
 
-In portable runtime-dispatch mode on bare-metal Coffee Lake AVX2, `fast-ml-dsa` beats `libcrux-ml-dsa 0.0.13` across **every cold op by 1.11×–1.53×** and `ml-dsa 0.1.3` by **3.09×–7.44×** (see [`BENCHMARK_REPORT.md` §7](BENCHMARK_REPORT.md) for warm ops, `keygen_encoded`, p95 latencies, and primitive microbenchmarks).
+In portable runtime-dispatch mode on bare-metal Coffee Lake AVX2, `fast-ml-dsa` beats `libcrux-ml-dsa 0.0.13` across **every cold op by 1.11×–1.53×** and `ml-dsa 0.1.3` by **3.09×–7.44×**.
 
 ### Cloud Linux AVX2: Google Colab Broadwell (`Intel Xeon @ 2.20GHz`)
 
-Uncontended native-release (`-C target-cpu=native`) 4-engine highlights on commit `1d5e2b4` (Linux `6.6.159+`, `rustc 1.100.1`, `gcc 13.3.0`; rows tagged `vCPU steal` in the shared VM run are omitted here — full table in [`BENCHMARK_REPORT.md` §4](BENCHMARK_REPORT.md)):
+Uncontended native-release (`-C target-cpu=native`) 4-engine highlights on commit `1d5e2b4` (Linux `6.6.159+`, `rustc 1.100.1`, `gcc 13.3.0`; rows tagged `vCPU steal` in the shared VM run are omitted here):
 
 | Level | Operation | `fast-ml-dsa` | `mldsa-native v2.1.0` | `fast` vs `native` | `libcrux 0.0.13` | `fast` vs `libcrux` | `ml-dsa 0.1.3` | `fast` vs `ml-dsa` |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
@@ -225,7 +225,7 @@ FIPS 204 deprecates expanded private keys in favor of 32-byte seeds. (At earlier
 
 ### Audit Status
 
-Commit `1d5e2b4` underwent an internal source review and dynamic testing pass (`Claude Mythos 5.2`, documented in `SECURITY_AUDIT.md`):
+Commit `1d5e2b4` underwent an internal source review and dynamic testing pass (`Claude Mythos 5.2`):
 - No exploitable cryptographic vulnerability was found.
 - Key generation, signing, and verification matched FIPS 204 on 5,000 NIST ACVP and Wycheproof checks across all five backend configurations (AVX-512, forced AVX2, x86_64 scalar, aarch64 NEON under QEMU, aarch64 scalar under QEMU), with only the six malformed `from_expanded` keys noted above.
 - 480,000 mutated signature/key/message/context checks and 144,000 mutated PKCS#8/SPKI DER checks showed zero unauthorized accepts and zero panics, agreeing 100% with `ml-dsa` v0.1.3 and `libcrux-ml-dsa` v0.0.13.

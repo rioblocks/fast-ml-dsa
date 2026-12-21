@@ -4,3 +4,8 @@
 /baseline-prof/target-native/
 /mldsa-native-bench/target/
 *.pdb
+/AUDIT_PREP.md
+/BENCHMARK_REPORT.md
+/CLAUDE.md
+/SECURITY_AUDIT.md
+/mldsa-native-bench/

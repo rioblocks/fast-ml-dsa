@@ -8,10 +8,10 @@ To report a suspected vulnerability in `fast-ml-dsa`, use one of the following p
 
 1. **GitHub Security Advisories (preferred):**
    Open a private advisory via the repository's **Security -> Advisories -> Report a vulnerability** page:
-   `https://github.com/igorls/fast-ml-dsa/security/advisories/new`
+   `https://github.com/rioblocks/fast-ml-dsa/security/advisories/new`
 
-2. **Email (placeholder — replace before publication):**
-   `security@example.com` *(TODO: replace with maintainer's private disclosure address before publishing to crates.io)*
+2. **Email (fallback if you cannot use GitHub Security Advisories):**
+   `security@rioblocks.io`
 
 Please include as much of the following as practical:
 
@@ -34,6 +34,6 @@ Please include as much of the following as practical:
 
 ## Audit Status
 
-`fast-ml-dsa` has undergone an internal source review and dynamic testing pass (`Claude Mythos 5.2`, documented in `SECURITY_AUDIT.md`), including cross-engine vector testing, mutation testing, guard-page bounds testing on AVX2/AVX-512, and `qemu-aarch64` NEON verification. **This review is not a formal proof and is not a substitute for an independent external human cryptographic audit.** Evaluate risk accordingly before using this crate in high-assurance production systems.
+`fast-ml-dsa` has undergone an internal source review and dynamic testing pass (`Claude Mythos 5.2`), including cross-engine vector testing, mutation testing, guard-page bounds testing on AVX2/AVX-512, and `qemu-aarch64` NEON verification. **This review is not a formal proof and is not a substitute for an independent external human cryptographic audit.** Evaluate risk accordingly before using this crate in high-assurance production systems.
 
 See the [Security](README.md#security) section of `README.md` for documented timing behavior, secret wiping, stack usage, deterministic vs. hedged signing, and known limitations.
