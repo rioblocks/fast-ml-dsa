@@ -42,12 +42,8 @@ pub(crate) fn shake128_34_x8_5blk(
                 let cnt = (active - idx).min(4);
                 let mut sr4 = [(0u8, 0u8); 4];
                 sr4[..cnt].copy_from_slice(&sr[idx..idx + cnt]);
-                let mut out4 = [[0u8; 5 * SHAKE128_RATE]; 4];
-                // SAFETY: cpuid_avx2 verified AVX2 support.
-                unsafe { avx2::shake128_34_x4_5blk(rho, &sr4, &mut out4, cnt) };
-                for l in 0..cnt {
-                    outs[idx + l] = out4[l];
-                }
+                // SAFETY: cpuid_avx2 verified AVX2 support; `outs[idx..idx + cnt]` has length `cnt`.
+                unsafe { avx2::shake128_34_x4_5blk(rho, &sr4, &mut outs[idx..idx + cnt], cnt) };
                 idx += cnt;
             }
             return;

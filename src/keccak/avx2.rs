@@ -1,13 +1,12 @@
 //! x86_64 AVX2 4-way batched Keccak-f[1600] (`SHAKE128` / `SHAKE256`).
 
-#![allow(clippy::undocumented_unsafe_blocks)]
-
 use core::arch::x86_64::*;
 
 use crate::keccak::scalar::{RC, SHAKE128_RATE, SHAKE256_RATE};
 
 #[inline(always)]
 unsafe fn rol64<const L: i32, const R: i32>(x: __m256i) -> __m256i {
+    // SAFETY: Caller has enabled `avx2` target feature.
     unsafe {
         let l = _mm256_slli_epi64::<L>(x);
         let r = _mm256_srli_epi64::<R>(x);
@@ -17,6 +16,7 @@ unsafe fn rol64<const L: i32, const R: i32>(x: __m256i) -> __m256i {
 
 #[inline(always)]
 unsafe fn xor5(a: __m256i, b: __m256i, c: __m256i, d: __m256i, e: __m256i) -> __m256i {
+    // SAFETY: Caller has enabled `avx2` target feature.
     unsafe {
         _mm256_xor_si256(
             _mm256_xor_si256(_mm256_xor_si256(a, b), _mm256_xor_si256(c, d)),
@@ -25,10 +25,86 @@ unsafe fn xor5(a: __m256i, b: __m256i, c: __m256i, d: __m256i, e: __m256i) -> __
     }
 }
 
+/// In-register 4x4 `u64` transpose and 32-byte unaligned stores directly into `outs[0..active]`.
+#[inline(always)]
+unsafe fn transpose_store_4x4<const BUF_LEN: usize>(
+    r0: __m256i,
+    r1: __m256i,
+    r2: __m256i,
+    r3: __m256i,
+    outs: &mut [[u8; BUF_LEN]],
+    off: usize,
+    active: usize,
+) {
+    debug_assert!(active <= 4 && outs.len() >= active && off + 32 <= BUF_LEN);
+    // SAFETY: Caller has enabled `avx2` and guarantees `outs.len() >= active` and `off + 32 <= BUF_LEN`.
+    unsafe {
+        let t0 = _mm256_unpacklo_epi64(r0, r1);
+        let t1 = _mm256_unpackhi_epi64(r0, r1);
+        let t2 = _mm256_unpacklo_epi64(r2, r3);
+        let t3 = _mm256_unpackhi_epi64(r2, r3);
+
+        if active == 4 {
+            let o0 = _mm256_permute2x128_si256::<0x20>(t0, t2);
+            let o1 = _mm256_permute2x128_si256::<0x20>(t1, t3);
+            let o2 = _mm256_permute2x128_si256::<0x31>(t0, t2);
+            let o3 = _mm256_permute2x128_si256::<0x31>(t1, t3);
+            _mm256_storeu_si256(outs[0].as_mut_ptr().add(off).cast(), o0);
+            _mm256_storeu_si256(outs[1].as_mut_ptr().add(off).cast(), o1);
+            _mm256_storeu_si256(outs[2].as_mut_ptr().add(off).cast(), o2);
+            _mm256_storeu_si256(outs[3].as_mut_ptr().add(off).cast(), o3);
+        } else {
+            if active >= 1 {
+                let o0 = _mm256_permute2x128_si256::<0x20>(t0, t2);
+                _mm256_storeu_si256(outs[0].as_mut_ptr().add(off).cast(), o0);
+            }
+            if active >= 2 {
+                let o1 = _mm256_permute2x128_si256::<0x20>(t1, t3);
+                _mm256_storeu_si256(outs[1].as_mut_ptr().add(off).cast(), o1);
+            }
+            if active >= 3 {
+                let o2 = _mm256_permute2x128_si256::<0x31>(t0, t2);
+                _mm256_storeu_si256(outs[2].as_mut_ptr().add(off).cast(), o2);
+            }
+        }
+    }
+}
+
+/// Store one transposed `u64` state word across `outs[0..active]` directly without a stack bounce.
+#[inline(always)]
+unsafe fn store_word_x4<const BUF_LEN: usize>(
+    w: __m256i,
+    outs: &mut [[u8; BUF_LEN]],
+    off: usize,
+    active: usize,
+) {
+    debug_assert!(active <= 4 && outs.len() >= active && off + 8 <= BUF_LEN);
+    // SAFETY: Caller has enabled `avx2` and guarantees `outs.len() >= active` and `off + 8 <= BUF_LEN`.
+    unsafe {
+        if active == 4 {
+            outs[0].as_mut_ptr().add(off).cast::<u64>().write_unaligned((_mm256_extract_epi64::<0>(w) as u64).to_le());
+            outs[1].as_mut_ptr().add(off).cast::<u64>().write_unaligned((_mm256_extract_epi64::<1>(w) as u64).to_le());
+            outs[2].as_mut_ptr().add(off).cast::<u64>().write_unaligned((_mm256_extract_epi64::<2>(w) as u64).to_le());
+            outs[3].as_mut_ptr().add(off).cast::<u64>().write_unaligned((_mm256_extract_epi64::<3>(w) as u64).to_le());
+        } else {
+            if active >= 1 {
+                outs[0].as_mut_ptr().add(off).cast::<u64>().write_unaligned((_mm256_extract_epi64::<0>(w) as u64).to_le());
+            }
+            if active >= 2 {
+                outs[1].as_mut_ptr().add(off).cast::<u64>().write_unaligned((_mm256_extract_epi64::<1>(w) as u64).to_le());
+            }
+            if active >= 3 {
+                outs[2].as_mut_ptr().add(off).cast::<u64>().write_unaligned((_mm256_extract_epi64::<2>(w) as u64).to_le());
+            }
+        }
+    }
+}
+
 /// 4-way parallel Keccak-f[1600] permutation on 4 independent 25-lane states transposed
 /// into `[__m256i; 25]`.
 #[target_feature(enable = "avx2")]
 pub(crate) unsafe fn keccak_f1600_x4(state: &mut [__m256i; 25]) {
+    // SAFETY: Function requires `avx2`. `state` is a valid mutable array of 25 `__m256i` lanes.
     unsafe {
         let mut aba = state[0];
         let mut abe = state[1];
@@ -56,7 +132,7 @@ pub(crate) unsafe fn keccak_f1600_x4(state: &mut [__m256i; 25]) {
         let mut aso = state[23];
         let mut asu = state[24];
 
-        for round in 0..24 {
+        for &rc in &RC {
             let bca = xor5(aba, aga, aka, ama, asa);
             let bce = xor5(abe, age, ake, ame, ase);
             let bci = xor5(abi, agi, aki, ami, asi);
@@ -76,7 +152,7 @@ pub(crate) unsafe fn keccak_f1600_x4(state: &mut [__m256i; 25]) {
             let t4 = rol64::<14, 50>(_mm256_xor_si256(asu, du));
             let eba = _mm256_xor_si256(
                 _mm256_xor_si256(t0, _mm256_andnot_si256(t1, t2)),
-                _mm256_set1_epi64x(RC[round] as i64),
+                _mm256_set1_epi64x(rc as i64),
             );
             let ebe = _mm256_xor_si256(t1, _mm256_andnot_si256(t2, t3));
             let ebi = _mm256_xor_si256(t2, _mm256_andnot_si256(t3, t4));
@@ -182,27 +258,25 @@ pub(crate) unsafe fn keccak_f1600_x4(state: &mut [__m256i; 25]) {
     }
 }
 
-/// Absorb 4 × 34-byte SHAKE128 seeds (`rho || s || r`) and squeeze 5 blocks (840 B) per lane.
+/// Absorb 4 × 34-byte SHAKE128 seeds (`rho || s || r`) and squeeze 5 blocks (840 B) directly
+/// into `outs[0..active]` via in-register 4x4 AVX2 transpose (zero stack bounce).
+///
+/// # Safety
+/// Caller must ensure AVX2 is supported, `active <= 4`, and `outs.len() >= active`.
 #[target_feature(enable = "avx2")]
 pub(crate) unsafe fn shake128_34_x4_5blk(
     rho: &[u8; 32],
     sr: &[(u8, u8); 4],
-    outs: &mut [[u8; 5 * SHAKE128_RATE]; 4],
+    outs: &mut [[u8; 5 * SHAKE128_RATE]],
     active: usize,
 ) {
+    assert!(active <= 4 && outs.len() >= active);
+    // SAFETY: Function requires `avx2`. `outs` has at least `active` buffers of `5 * 168 = 840` bytes;
+    // block offsets `base = b * 168` satisfy `base + 160 + 8 = base + 168 <= 840`.
     unsafe {
         let mut st = [_mm256_setzero_si256(); 25];
         for i in 0..4 {
-            let w = u64::from_le_bytes([
-                rho[8 * i],
-                rho[8 * i + 1],
-                rho[8 * i + 2],
-                rho[8 * i + 3],
-                rho[8 * i + 4],
-                rho[8 * i + 5],
-                rho[8 * i + 6],
-                rho[8 * i + 7],
-            ]);
+            let w = u64::from_le(rho.as_ptr().add(8 * i).cast::<u64>().read_unaligned());
             st[i] = _mm256_set1_epi64x(w as i64);
         }
         st[4] = _mm256_set_epi64x(
@@ -213,24 +287,25 @@ pub(crate) unsafe fn shake128_34_x4_5blk(
         );
         st[SHAKE128_RATE / 8 - 1] = _mm256_set1_epi64x((1u64 << 63) as i64);
 
-        let mut lane_words = [[0u64; 4]; 21];
         for b in 0..5 {
             keccak_f1600_x4(&mut st);
-            for w in 0..21 {
-                _mm256_storeu_si256(lane_words[w].as_mut_ptr().cast(), st[w]);
-            }
             let base = b * SHAKE128_RATE;
-            for lane in 0..active {
-                let dst = &mut outs[lane][base..base + SHAKE128_RATE];
-                for w in 0..21 {
-                    dst[8 * w..8 * w + 8].copy_from_slice(&lane_words[w][lane].to_le_bytes());
-                }
-            }
+            transpose_store_4x4(st[0], st[1], st[2], st[3], outs, base, active);
+            transpose_store_4x4(st[4], st[5], st[6], st[7], outs, base + 32, active);
+            transpose_store_4x4(st[8], st[9], st[10], st[11], outs, base + 64, active);
+            transpose_store_4x4(st[12], st[13], st[14], st[15], outs, base + 96, active);
+            transpose_store_4x4(st[16], st[17], st[18], st[19], outs, base + 128, active);
+            store_word_x4(st[20], outs, base + 160, active);
         }
     }
 }
 
-/// Absorb 4 × 66-byte SHAKE256 seeds (`rhop || nonce_le`) and squeeze `BLOCKS` blocks per lane.
+/// Absorb 4 × 66-byte SHAKE256 seeds (`rhop || nonce_le`) and squeeze `BLOCKS` blocks directly
+/// into `outs[0..active]` via in-register 4x4 AVX2 transpose (zero stack bounce).
+///
+/// # Safety
+/// Caller must ensure AVX2 is supported, `active <= 4`, `outs.len() >= active`, and
+/// `BUF_LEN == BLOCKS * SHAKE256_RATE`.
 #[target_feature(enable = "avx2")]
 pub(crate) unsafe fn shake256_66_x4_blocks<const BLOCKS: usize, const BUF_LEN: usize>(
     rhop: &[u8; 64],
@@ -238,20 +313,13 @@ pub(crate) unsafe fn shake256_66_x4_blocks<const BLOCKS: usize, const BUF_LEN: u
     outs: &mut [[u8; BUF_LEN]],
     active: usize,
 ) {
-    debug_assert_eq!(BUF_LEN, BLOCKS * SHAKE256_RATE);
+    assert!(active <= 4 && outs.len() >= active && BUF_LEN == BLOCKS * SHAKE256_RATE);
+    // SAFETY: Function requires `avx2`. `outs` has at least `active` buffers of `BLOCKS * 136` bytes;
+    // block offsets `base = b * 136` satisfy `base + 128 + 8 = base + 136 <= BUF_LEN`.
     unsafe {
         let mut st = [_mm256_setzero_si256(); 25];
         for i in 0..8 {
-            let w = u64::from_le_bytes([
-                rhop[8 * i],
-                rhop[8 * i + 1],
-                rhop[8 * i + 2],
-                rhop[8 * i + 3],
-                rhop[8 * i + 4],
-                rhop[8 * i + 5],
-                rhop[8 * i + 6],
-                rhop[8 * i + 7],
-            ]);
+            let w = u64::from_le(rhop.as_ptr().add(8 * i).cast::<u64>().read_unaligned());
             st[i] = _mm256_set1_epi64x(w as i64);
         }
         st[8] = _mm256_set_epi64x(
@@ -262,19 +330,24 @@ pub(crate) unsafe fn shake256_66_x4_blocks<const BLOCKS: usize, const BUF_LEN: u
         );
         st[SHAKE256_RATE / 8 - 1] = _mm256_set1_epi64x((1u64 << 63) as i64);
 
-        let mut lane_words = [[0u64; 4]; 17];
         for b in 0..BLOCKS {
             keccak_f1600_x4(&mut st);
-            for w in 0..17 {
-                _mm256_storeu_si256(lane_words[w].as_mut_ptr().cast(), st[w]);
-            }
             let base = b * SHAKE256_RATE;
-            for lane in 0..active {
-                let dst = &mut outs[lane][base..base + SHAKE256_RATE];
-                for w in 0..17 {
-                    dst[8 * w..8 * w + 8].copy_from_slice(&lane_words[w][lane].to_le_bytes());
-                }
-            }
+            transpose_store_4x4(st[0], st[1], st[2], st[3], outs, base, active);
+            transpose_store_4x4(st[4], st[5], st[6], st[7], outs, base + 32, active);
+            transpose_store_4x4(st[8], st[9], st[10], st[11], outs, base + 64, active);
+            transpose_store_4x4(st[12], st[13], st[14], st[15], outs, base + 96, active);
+            store_word_x4(st[16], outs, base + 128, active);
+        }
+        #[cfg(feature = "zeroize")]
+        {
+            use zeroize::Zeroize;
+            // SAFETY: `st` is an initialized array of 25 `__m256i` values (800 contiguous bytes).
+            let bytes = core::slice::from_raw_parts_mut(
+                st.as_mut_ptr().cast::<u8>(),
+                core::mem::size_of_val(&st),
+            );
+            bytes.zeroize();
         }
     }
 }
