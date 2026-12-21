@@ -728,6 +728,7 @@ pub(crate) unsafe fn pointwise_mul_avx512(a: &Poly, b: &Poly, out: &mut Poly) {
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw")]
 pub(crate) unsafe fn pointwise_mul_acc_avx512(row: &[Poly], vec: &[Poly], out: &mut Poly) {
     assert_eq!(row.len(), vec.len());
+    assert!(row.len() <= 8);
     // SAFETY: All `Poly` operands are 64-byte aligned with 256 `i32`s; `j < row.len() == vec.len()`.
     unsafe {
         let q = _mm512_set1_epi32(Q);
@@ -767,6 +768,7 @@ pub(crate) unsafe fn pointwise_mul_acc_sub_avx512(
     out: &mut Poly,
 ) {
     assert_eq!(row.len(), vec.len());
+    assert!(row.len() <= 7);
     // SAFETY: All `Poly` operands are 64-byte aligned with 256 `i32`s; `j < row.len() == vec.len()`.
     unsafe {
         let q = _mm512_set1_epi32(Q);
@@ -1042,10 +1044,13 @@ unsafe fn make_hint_avx512(
 
 /// FIPS 204 `UseHint` for `gamma2 = (q - 1) / 32`.
 ///
+/// Precondition: `hint_indices` must be strictly increasing (`hint_indices.windows(2).all(|w| w[0] < w[1])`).
+///
 /// # Safety
 /// Caller must ensure CPU supports `avx512f`, `avx512vl`, `avx512dq`, and `avx512bw`.
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw")]
 pub(crate) unsafe fn use_hint_32_avx512(a: &Poly, hint_indices: &[u8], out: &mut Poly) {
+    debug_assert!(hint_indices.windows(2).all(|w| w[0] < w[1]));
     // SAFETY: `a` and `out` are 64-byte aligned with 256 `i32`s; `idx >> 4 < 16` for all `u8`.
     unsafe {
         let mut bits = [0u16; 16];
@@ -1077,10 +1082,13 @@ pub(crate) unsafe fn use_hint_32_avx512(a: &Poly, hint_indices: &[u8], out: &mut
 
 /// FIPS 204 `UseHint` for `gamma2 = (q - 1) / 88`.
 ///
+/// Precondition: `hint_indices` must be strictly increasing (`hint_indices.windows(2).all(|w| w[0] < w[1])`).
+///
 /// # Safety
 /// Caller must ensure CPU supports `avx512f`, `avx512vl`, `avx512dq`, and `avx512bw`.
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw")]
 pub(crate) unsafe fn use_hint_88_avx512(a: &Poly, hint_indices: &[u8], out: &mut Poly) {
+    debug_assert!(hint_indices.windows(2).all(|w| w[0] < w[1]));
     // SAFETY: `a` and `out` are 64-byte aligned with 256 `i32`s; `idx >> 4 < 16` for all `u8`.
     unsafe {
         let mut bits = [0u16; 16];
@@ -1112,20 +1120,23 @@ pub(crate) unsafe fn use_hint_88_avx512(a: &Poly, hint_indices: &[u8], out: &mut
     }
 }
 
-/// Branchless constant-time norm check: returns `true` iff any `|p[i]| >= bound`.
+/// Branchless constant-time norm check: returns `true` iff any `|p[i]| >= bound` (including `i32::MIN`).
+///
+/// Panics if `bound < 1 || bound >= (1 << 30)`.
 ///
 /// # Safety
 /// Caller must ensure CPU supports `avx512f`, `avx512vl`, `avx512dq`, and `avx512bw`.
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw")]
 pub(crate) unsafe fn chknorm_avx512(p: &Poly, bound: i32) -> bool {
+    assert!(bound >= 1 && bound < (1 << 30));
     // SAFETY: `p` is 64-byte aligned with 256 `i32`s.
     unsafe {
-        let b = _mm512_set1_epi32(bound);
+        let bm1 = _mm512_set1_epi32(bound - 1);
+        let thresh = _mm512_set1_epi32(2 * bound - 1);
         let mut bad = 0u16;
         for i in (0..256).step_by(16) {
             let v = _mm512_load_si512(p.0.as_ptr().add(i).cast());
-            let abs = _mm512_abs_epi32(v);
-            bad |= _mm512_cmpge_epi32_mask(abs, b);
+            bad |= _mm512_cmpge_epu32_mask(_mm512_add_epi32(v, bm1), thresh);
         }
         bad != 0
     }

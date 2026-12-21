@@ -150,24 +150,42 @@ pub(crate) fn pack_eta2(p: &Poly, out: &mut [u8]) {
 }
 
 /// Unpack `s1`/`s2` polynomial with `eta = 2` (96 bytes) into 256 centered coeffs in `[-2, 2]`.
+#[cfg(test)]
 #[inline]
 pub(crate) fn unpack_eta2(bytes: &[u8], out: &mut Poly) {
+    let _ = unpack_eta2_checked(bytes, out);
+}
+
+/// Constant-time checked unpack for `eta = 2` (96 bytes -> 256 coeffs in `[-2, 2]`).
+///
+/// Always decodes all 256 3-bit values without early exit and returns `0` iff every
+/// coefficient lies in `[-2, 2]` (i.e. raw value in `0..=4`), or nonzero otherwise.
+#[inline]
+pub(crate) fn unpack_eta2_checked(bytes: &[u8], out: &mut Poly) -> u32 {
     debug_assert_eq!(bytes.len(), 96);
     let a = &mut out.0;
+    let mut bad = 0u32;
     for i in 0..32 {
         let b = 3 * i;
         let r0 = bytes[b] as i32;
         let r1 = bytes[b + 1] as i32;
         let r2 = bytes[b + 2] as i32;
-        a[8 * i] = 2 - (r0 & 7);
-        a[8 * i + 1] = 2 - ((r0 >> 3) & 7);
-        a[8 * i + 2] = 2 - (((r0 >> 6) | (r1 << 2)) & 7);
-        a[8 * i + 3] = 2 - ((r1 >> 1) & 7);
-        a[8 * i + 4] = 2 - ((r1 >> 4) & 7);
-        a[8 * i + 5] = 2 - (((r1 >> 7) | (r2 << 1)) & 7);
-        a[8 * i + 6] = 2 - ((r2 >> 2) & 7);
-        a[8 * i + 7] = 2 - ((r2 >> 5) & 7);
+        let vs = [
+            r0 & 7,
+            (r0 >> 3) & 7,
+            ((r0 >> 6) | (r1 << 2)) & 7,
+            (r1 >> 1) & 7,
+            (r1 >> 4) & 7,
+            ((r1 >> 7) | (r2 << 1)) & 7,
+            (r2 >> 2) & 7,
+            (r2 >> 5) & 7,
+        ];
+        for (j, &v) in vs.iter().enumerate() {
+            bad |= (4i32.wrapping_sub(v) >> 31) as u32;
+            a[8 * i + j] = 2 - v;
+        }
     }
+    bad
 }
 
 /// Pack `s1`/`s2` polynomial with `eta = 4` (256 coeffs in `[-4, 4]`) into 128 bytes (4 bits/coeff).
@@ -183,15 +201,31 @@ pub(crate) fn pack_eta4(p: &Poly, out: &mut [u8]) {
 }
 
 /// Unpack `s1`/`s2` polynomial with `eta = 4` (128 bytes) into 256 centered coeffs in `[-4, 4]`.
+#[cfg(test)]
 #[inline]
 pub(crate) fn unpack_eta4(bytes: &[u8], out: &mut Poly) {
+    let _ = unpack_eta4_checked(bytes, out);
+}
+
+/// Constant-time checked unpack for `eta = 4` (128 bytes -> 256 coeffs in `[-4, 4]`).
+///
+/// Always decodes all 256 4-bit nibbles without early exit and returns `0` iff every
+/// coefficient lies in `[-4, 4]` (i.e. raw nibble in `0..=8`), or nonzero otherwise.
+#[inline]
+pub(crate) fn unpack_eta4_checked(bytes: &[u8], out: &mut Poly) -> u32 {
     debug_assert_eq!(bytes.len(), 128);
     let a = &mut out.0;
+    let mut bad = 0u32;
     for i in 0..128 {
         let b = bytes[i] as i32;
-        a[2 * i] = 4 - (b & 0x0F);
-        a[2 * i + 1] = 4 - (b >> 4);
+        let v0 = b & 0x0F;
+        let v1 = b >> 4;
+        bad |= (8i32.wrapping_sub(v0) >> 31) as u32;
+        bad |= (8i32.wrapping_sub(v1) >> 31) as u32;
+        a[2 * i] = 4 - v0;
+        a[2 * i + 1] = 4 - v1;
     }
+    bad
 }
 
 /// Pack `z` polynomial with `gamma1 = 2^17` (576 bytes, 18 bits/coeff) from centered coeffs.

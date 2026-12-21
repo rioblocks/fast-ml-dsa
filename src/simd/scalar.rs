@@ -82,8 +82,8 @@ pub(crate) fn pointwise_mul(a: &Poly, b: &Poly, out: &mut Poly) {
 /// Pointwise dot product `out[i] = montgomery_reduce(sum_j row[j][i] * vec[j][i])`.
 /// Uses a single 64-bit accumulator and one Montgomery reduction per coefficient.
 pub(crate) fn pointwise_mul_acc(row: &[Poly], vec: &[Poly], out: &mut Poly) {
-    debug_assert_eq!(row.len(), vec.len());
-    debug_assert!(row.len() <= 8);
+    assert_eq!(row.len(), vec.len());
+    assert!(row.len() <= 8);
     let n = row.len();
     for i in 0..256 {
         let mut acc = 0i64;
@@ -102,8 +102,8 @@ pub(crate) fn pointwise_mul_acc_sub(
     t1_2d: &Poly,
     out: &mut Poly,
 ) {
-    debug_assert_eq!(row.len(), vec.len());
-    debug_assert!(row.len() <= 7);
+    assert_eq!(row.len(), vec.len());
+    assert!(row.len() <= 7);
     let n = row.len();
     for i in 0..256 {
         let mut acc = -((c.0[i] as i64) * (t1_2d.0[i] as i64));
@@ -114,19 +114,19 @@ pub(crate) fn pointwise_mul_acc_sub(
     }
 }
 
-/// `out[i] = a[i] + b[i]` (no reduction).
+/// `out[i] = a[i].wrapping_add(b[i])` (no reduction).
 #[inline]
 pub(crate) fn poly_add(a: &Poly, b: &Poly, out: &mut Poly) {
     for i in 0..256 {
-        out.0[i] = a.0[i] + b.0[i];
+        out.0[i] = a.0[i].wrapping_add(b.0[i]);
     }
 }
 
-/// `out[i] = a[i] - b[i]` (no reduction).
+/// `out[i] = a[i].wrapping_sub(b[i])` (no reduction).
 #[inline]
 pub(crate) fn poly_sub(a: &Poly, b: &Poly, out: &mut Poly) {
     for i in 0..256 {
-        out.0[i] = a.0[i] - b.0[i];
+        out.0[i] = a.0[i].wrapping_sub(b.0[i]);
     }
 }
 
@@ -146,14 +146,21 @@ pub(crate) fn caddq_poly(p: &mut Poly) {
     }
 }
 
+/// FIPS 204 Algorithm 35 (`Power2Round`) for a single coefficient in `[0, Q)`.
+#[inline(always)]
+pub(crate) const fn power2round_coeff(r: i32) -> (i32, i32) {
+    let r1 = (r + (1 << 12) - 1) >> 13;
+    let r0 = r - (r1 << 13);
+    (r1, r0)
+}
+
 /// `a1[i] = (a[i] + (1<<12) - 1) >> 13`, `a0[i] = a[i] - (a1[i] << 13)` for `a[i] in [0, Q)`.
 #[inline]
 pub(crate) fn power2round(a: &Poly, a1: &mut Poly, a0: &mut Poly) {
     for i in 0..256 {
-        let r = a.0[i];
-        let r1 = (r + (1 << 12) - 1) >> 13;
+        let (r1, r0) = power2round_coeff(a.0[i]);
         a1.0[i] = r1;
-        a0.0[i] = r - (r1 << 13);
+        a0.0[i] = r0;
     }
 }
 
@@ -223,6 +230,26 @@ pub(crate) fn make_hint_88(
     make_hint_generic(a0, a1, GAMMA2_88, out_indices, written)
 }
 
+/// Branchless `MakeHint` predicate for a single coefficient pair.
+#[inline(always)]
+const fn make_hint_coeff(x0: i32, x1: i32, gamma2: i32) -> bool {
+    (x0 > gamma2) | (x0 < -gamma2) | ((x0 == -gamma2) & (x1 != 0))
+}
+
+/// Branchless `MakeHint` predicate for `gamma2 = (q - 1) / 32`.
+#[cfg_attr(not(kani), allow(dead_code))]
+#[inline(always)]
+pub(crate) const fn make_hint_coeff_32(x0: i32, x1: i32) -> bool {
+    make_hint_coeff(x0, x1, GAMMA2_32)
+}
+
+/// Branchless `MakeHint` predicate for `gamma2 = (q - 1) / 88`.
+#[cfg_attr(not(kani), allow(dead_code))]
+#[inline(always)]
+pub(crate) const fn make_hint_coeff_88(x0: i32, x1: i32) -> bool {
+    make_hint_coeff(x0, x1, GAMMA2_88)
+}
+
 #[inline(always)]
 fn make_hint_generic(
     a0: &Poly,
@@ -236,7 +263,7 @@ fn make_hint_generic(
     for i in 0..256 {
         let x0 = a0.0[i];
         let x1 = a1.0[i];
-        let hint = (x0 > gamma2) | (x0 < -gamma2) | ((x0 == -gamma2) & (x1 != 0));
+        let hint = make_hint_coeff(x0, x1, gamma2);
         if hint {
             if written < cap {
                 out_indices[written] = i as u8;
@@ -248,66 +275,82 @@ fn make_hint_generic(
     count
 }
 
-/// Apply sparse hint indices (strictly increasing slice of `0..=255`) to `a` (in `[0, Q)`)
-/// and write `w1` for `gamma2 = (q - 1) / 32` (`m = 16`).
+/// FIPS 204 `UseHint` for a single coefficient (`gamma2 = (q - 1) / 32`, `m = 16`).
+#[inline(always)]
+pub(crate) const fn use_hint_coeff_32(a: i32, h: bool) -> i32 {
+    let (a1, a0) = decompose_coeff_32(a);
+    let adj = if a0 > 0 {
+        (a1 + 1) & 15
+    } else {
+        (a1 - 1) & 15
+    };
+    if h { adj } else { a1 }
+}
+
+/// FIPS 204 `UseHint` for a single coefficient (`gamma2 = (q - 1) / 88`, `m = 44`).
+#[inline(always)]
+pub(crate) const fn use_hint_coeff_88(a: i32, h: bool) -> i32 {
+    let (a1, a0) = decompose_coeff_88(a);
+    let adj = if a0 > 0 {
+        if a1 == 43 { 0 } else { a1 + 1 }
+    } else if a1 == 0 {
+        43
+    } else {
+        a1 - 1
+    };
+    if h { adj } else { a1 }
+}
+
+/// Apply sparse hint indices to `a` (in `[0, Q)`) and write `w1` for `gamma2 = (q - 1) / 32` (`m = 16`).
+///
+/// Precondition: `hint_indices` must be strictly increasing (`hint_indices.windows(2).all(|w| w[0] < w[1])`).
 pub(crate) fn use_hint_32(a: &Poly, hint_indices: &[u8], out: &mut Poly) {
+    debug_assert!(hint_indices.windows(2).all(|w| w[0] < w[1]));
     let mut hi = 0usize;
     let hlen = hint_indices.len();
     for i in 0..256 {
-        let (a1, a0) = decompose_coeff_32(a.0[i]);
         let h = if hi < hlen && hint_indices[hi] as usize == i {
             hi += 1;
             true
         } else {
             false
         };
-        let adj = if a0 > 0 {
-            (a1 + 1) & 15
-        } else {
-            (a1 - 1) & 15
-        };
-        out.0[i] = if h { adj } else { a1 };
+        out.0[i] = use_hint_coeff_32(a.0[i], h);
     }
 }
 
-/// Apply sparse hint indices (strictly increasing slice of `0..=255`) to `a` (in `[0, Q)`)
-/// and write `w1` for `gamma2 = (q - 1) / 88` (`m = 44`).
+/// Apply sparse hint indices to `a` (in `[0, Q)`) and write `w1` for `gamma2 = (q - 1) / 88` (`m = 44`).
+///
+/// Precondition: `hint_indices` must be strictly increasing (`hint_indices.windows(2).all(|w| w[0] < w[1])`).
 pub(crate) fn use_hint_88(a: &Poly, hint_indices: &[u8], out: &mut Poly) {
+    debug_assert!(hint_indices.windows(2).all(|w| w[0] < w[1]));
     let mut hi = 0usize;
     let hlen = hint_indices.len();
     for i in 0..256 {
-        let (a1, a0) = decompose_coeff_88(a.0[i]);
         let h = if hi < hlen && hint_indices[hi] as usize == i {
             hi += 1;
             true
         } else {
             false
         };
-        let adj = if a0 > 0 {
-            if a1 == 43 { 0 } else { a1 + 1 }
-        } else if a1 == 0 {
-            43
-        } else {
-            a1 - 1
-        };
-        out.0[i] = if h { adj } else { a1 };
+        out.0[i] = use_hint_coeff_88(a.0[i], h);
     }
 }
 
-/// Constant-time infinity-norm check: returns `true` iff any `|p[i]| >= bound`.
-/// Assumes `bound > 0` and `|p[i]| < Q` (branchless reduction, no early exit).
+/// Constant-time infinity-norm check: returns `true` iff any `|p[i]| >= bound` (including `i32::MIN`).
+///
+/// Panics if `bound < 1 || bound >= (1 << 30)`.
 #[inline]
 pub(crate) fn chknorm(p: &Poly, bound: i32) -> bool {
-    let mut fail = 0i32;
+    assert!(bound >= 1 && bound < (1 << 30));
+    let bm1 = bound - 1;
+    let limit = (2 * bound - 1) as u32;
+    let mut bad = 0u32;
     for i in 0..256 {
         let x = p.0[i];
-        // Branchless |x|: sign = x >> 31, abs = x - (sign & (2 * x))
-        let t = x >> 31;
-        let abs = x - (t & (x.wrapping_add(x)));
-        // Negative iff abs >= bound (i.e. bound - 1 - abs < 0)
-        fail |= bound - 1 - abs;
+        bad |= ((x.wrapping_add(bm1)) as u32 >= limit) as u32;
     }
-    fail < 0
+    bad != 0
 }
 
 /// Rejection-sample uniform elements `< Q` from 3-byte chunks (FIPS 204 Algorithm 30).

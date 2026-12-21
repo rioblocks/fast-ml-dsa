@@ -9,7 +9,7 @@ use crate::{
 };
 
 #[cfg(feature = "zeroize")]
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 /// Sample a single polynomial with `rej_ntt_poly` fallback (only triggered if 840 bytes
 /// fail to yield 256 elements < Q, probability ~10^-44).
@@ -35,21 +35,29 @@ fn rej_bounded_poly_fallback<const BLOCKS: usize, const BUF_LEN: usize>(
     mut filled: usize,
 ) {
     debug_assert_eq!(BUF_LEN, BLOCKS * SHAKE256_RATE);
-    let mut dummy = [0u8; BUF_LEN];
-    let mut st = keccak::scalar::shake256_66_squeeze_blocks::<BLOCKS>(rhop, nonce, &mut dummy);
     #[cfg(feature = "zeroize")]
-    dummy.zeroize();
+    let mut dummy = Zeroizing::new([0u8; BUF_LEN]);
+    #[cfg(not(feature = "zeroize"))]
+    let mut dummy = [0u8; BUF_LEN];
+    let mut st =
+        keccak::scalar::shake256_66_squeeze_blocks::<BLOCKS>(rhop, nonce, dummy.as_mut_slice());
+    #[cfg(feature = "zeroize")]
+    drop(dummy);
+    #[cfg(feature = "zeroize")]
+    let mut block = Zeroizing::new([0u8; SHAKE256_RATE]);
+    #[cfg(not(feature = "zeroize"))]
     let mut block = [0u8; SHAKE256_RATE];
     while filled < 256 {
+        #[cfg(feature = "zeroize")]
+        st.squeeze_block(&mut *block);
+        #[cfg(not(feature = "zeroize"))]
         st.squeeze_block(&mut block);
         filled = if eta == 2 {
-            simd::rej_eta2(&mut out.0, filled, &block)
+            simd::rej_eta2(&mut out.0, filled, block.as_slice())
         } else {
-            simd::rej_eta4(&mut out.0, filled, &block)
+            simd::rej_eta4(&mut out.0, filled, block.as_slice())
         };
     }
-    #[cfg(feature = "zeroize")]
-    block.zeroize();
 }
 
 /// Expand the full `K x L` matrix `A_hat` (row-major) in place using 8-way batched SHAKE128.
@@ -162,6 +170,9 @@ fn expand_s_blocks<const BLOCKS: usize, const BUF_LEN: usize>(
     let l = s1.len();
     let total = l + s2.len();
     let mut nonces = [0u16; 8];
+    #[cfg(feature = "zeroize")]
+    let mut bufs = Zeroizing::new([[0u8; BUF_LEN]; 8]);
+    #[cfg(not(feature = "zeroize"))]
     let mut bufs = [[0u8; BUF_LEN]; 8];
 
     let mut idx = 0usize;
@@ -189,9 +200,6 @@ fn expand_s_blocks<const BLOCKS: usize, const BUF_LEN: usize>(
         }
         idx += count;
     }
-
-    #[cfg(feature = "zeroize")]
-    bufs.zeroize();
 }
 
 /// Expand all `L` masking polynomials `y` (nonces `kappa..kappa+L`) in a single
@@ -205,6 +213,9 @@ pub(crate) fn expand_mask_into<P: ParamSpec>(rhopp: &[u8; 64], kappa: u16, y: &m
     for r in 0..P::L {
         nonces[r] = kappa + r as u16;
     }
+    #[cfg(feature = "zeroize")]
+    let mut bufs = Zeroizing::new([[0u8; 5 * SHAKE256_RATE]; 8]);
+    #[cfg(not(feature = "zeroize"))]
     let mut bufs = [[0u8; 5 * SHAKE256_RATE]; 8];
     keccak::shake256_66_x8_blocks::<5, { 5 * SHAKE256_RATE }>(rhopp, &nonces, &mut bufs[..P::L], P::L);
 
@@ -217,9 +228,6 @@ pub(crate) fn expand_mask_into<P: ParamSpec>(rhopp: &[u8; 64], kappa: u16, y: &m
             simd::unpack_z20(&bufs[r][..640], &mut y[r]);
         }
     }
-
-    #[cfg(feature = "zeroize")]
-    bufs.zeroize();
 }
 
 /// FIPS 204 Algorithm 29 `SampleInBall`.
