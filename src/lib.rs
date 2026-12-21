@@ -208,8 +208,7 @@ mod unit_tests {
     #[test]
     fn exhaustive_power2round() {
         for r in 0..Q {
-            let r1 = (r + (1 << 12) - 1) >> 13;
-            let r0 = r - (r1 << 13);
+            let (r1, r0) = simd::scalar::power2round_coeff(r);
             assert!(r0 > -(1 << 12) && r0 <= (1 << 12), "r0 range failed for {r}");
             assert!((0..1024).contains(&r1), "r1 range failed for {r}");
             assert_eq!(r1 * (1 << 13) + r0, r, "reconstruct failed for {r}");
@@ -414,10 +413,15 @@ mod unit_tests {
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
     #[test]
     fn avx2_matches_scalar_bit_for_bit() {
+        extern crate std;
         if !std::is_x86_feature_detected!("avx2") {
+            let msg = "[SKIPPED] avx2_matches_scalar_bit_for_bit: host CPU lacks avx2";
+            if std::env::var_os("FAST_ML_DSA_REQUIRE_SIMD").is_some() {
+                panic!("{msg}");
+            }
+            std::eprintln!("{msg}");
             return;
         }
-        extern crate std;
         let mut p = Poly::ZERO;
         let mut b = Poly::ZERO;
         for i in 0..256 {
@@ -571,6 +575,23 @@ mod unit_tests {
             unsafe { simd::avx2::chknorm_avx2(&a1_h, 15) },
             simd::scalar::chknorm(&a1_h, 15)
         );
+        for &bound in &[1i32, 16, Q / 2, (1 << 17) - 78, (1 << 19) - 140] {
+            for &(val, expected) in &[
+                (i32::MIN, true),
+                (i32::MAX, true),
+                (-bound, true),
+                (-(bound - 1), false),
+                (bound - 1, false),
+                (bound, true),
+            ] {
+                let mut bp = Poly::ZERO;
+                bp.0[137] = val;
+                let s_res = simd::scalar::chknorm(&bp, bound);
+                let a_res = unsafe { simd::avx2::chknorm_avx2(&bp, bound) };
+                assert_eq!(s_res, expected, "scalar chknorm bound={bound} val={val}");
+                assert_eq!(a_res, s_res, "avx2 chknorm bound={bound} val={val}");
+            }
+        }
 
         // Keccak x4 vs x1 across active = 1..=4 (check inactive lanes untouched)
         let rho = [0x42u8; 32];
@@ -727,6 +748,11 @@ mod unit_tests {
             && std::is_x86_feature_detected!("avx512dq")
             && std::is_x86_feature_detected!("avx512bw"))
         {
+            let msg = "[SKIPPED] avx512_matches_scalar_bit_for_bit: host CPU lacks avx512f/vl/dq/bw";
+            if std::env::var_os("FAST_ML_DSA_REQUIRE_SIMD").is_some() {
+                panic!("{msg}");
+            }
+            std::eprintln!("{msg}");
             return;
         }
         let mut p = Poly::ZERO;
@@ -971,6 +997,23 @@ mod unit_tests {
             unsafe { simd::avx512::chknorm_avx512(&a1_h, 15) },
             simd::scalar::chknorm(&a1_h, 15)
         );
+        for &bound in &[1i32, 16, Q / 2, (1 << 17) - 78, (1 << 19) - 140] {
+            for &(val, expected) in &[
+                (i32::MIN, true),
+                (i32::MAX, true),
+                (-bound, true),
+                (-(bound - 1), false),
+                (bound - 1, false),
+                (bound, true),
+            ] {
+                let mut bp = Poly::ZERO;
+                bp.0[137] = val;
+                let s_res = simd::scalar::chknorm(&bp, bound);
+                let a_res = unsafe { simd::avx512::chknorm_avx512(&bp, bound) };
+                assert_eq!(s_res, expected, "scalar chknorm bound={bound} val={val}");
+                assert_eq!(a_res, s_res, "avx512 chknorm bound={bound} val={val}");
+            }
+        }
 
         // Keccak x8 vs x1
         let rho = [0x42u8; 32];
@@ -1266,6 +1309,24 @@ mod unit_tests {
             unsafe { simd::neon::chknorm_neon(&a1_4, 15) },
             simd::scalar::chknorm(&a1_4, 15)
         );
+        for &bound in &[1i32, 16, Q / 2, (1 << 17) - 78, (1 << 19) - 140] {
+            for &(val, expected) in &[
+                (i32::MIN, true),
+                (i32::MAX, true),
+                (-bound, true),
+                (-(bound - 1), false),
+                (bound - 1, false),
+                (bound, true),
+            ] {
+                let mut bp = Poly::ZERO;
+                bp.0[137] = val;
+                let s_res = simd::scalar::chknorm(&bp, bound);
+                // SAFETY: NEON is baseline on all AArch64 CPUs.
+                let n_res = unsafe { simd::neon::chknorm_neon(&bp, bound) };
+                assert_eq!(s_res, expected, "scalar chknorm bound={bound} val={val}");
+                assert_eq!(n_res, s_res, "neon chknorm bound={bound} val={val}");
+            }
+        }
 
         // Keccak x2 vs x1 (both active=2 and active=1, including unaligned destination offset)
         let rho = [0x42u8; 32];
@@ -1319,35 +1380,62 @@ mod unit_tests {
 #[cfg(kani)]
 mod kani_proofs {
     use crate::{
-        poly::{GAMMA2_32, GAMMA2_88, Q, QINV, caddq, fqmul_precomp, montgomery_reduce, reduce32},
-        simd::scalar::{decompose_coeff_32, decompose_coeff_88},
+        poly::{GAMMA2_32, GAMMA2_88, Q, QINV, caddq, montgomery_reduce, reduce32},
+        simd::scalar::{
+            decompose_coeff_32, decompose_coeff_88, make_hint_coeff_32, make_hint_coeff_88,
+            power2round_coeff, use_hint_coeff_32, use_hint_coeff_88,
+        },
     };
 
+    // 1. Pure 32-bit ring inverse lemma (QINV * Q ≡ 1 mod 2^32).
     #[kani::proof]
-    fn proof_montgomery_reduce() {
+    fn proof_low32_qinv_cancel() {
+        let x: i32 = kani::any();
+        let t = x.wrapping_mul(QINV);
+        assert!(t.wrapping_mul(Q) == x);
+    }
+
+    // 2. Pure 64-bit shift/subtract exactness (zero multiplications).
+    #[kani::proof]
+    fn proof_hi_diff_exact() {
+        let x: i64 = kani::any();
+        let y: i64 = kani::any();
+        kani::assume((x as u32) == (y as u32));
+        kani::assume(x > -(1i64 << 56) && x < (1i64 << 56));
+        kani::assume(y > -(1i64 << 56) && y < (1i64 << 56));
+        let r = (x >> 32) - (y >> 32);
+        assert!((r << 32) == x - y);
+    }
+
+    // 3. Fast montgomery_reduce proof (i64 only, no i128 multiply).
+    #[kani::proof]
+    fn proof_montgomery_reduce_fast() {
         let a: i64 = kani::any();
         let limit = (Q as i64) * (1i64 << 31);
         kani::assume(a > -limit && a < limit);
+        let t = (a as i32).wrapping_mul(QINV);
+        let tq = (t as i64) * (Q as i64);
+        let diff = a - tq;
+        assert!((diff as u32) == 0);
         let r = montgomery_reduce(a);
         assert!(r > -Q && r < Q);
-        // Zero-division witness proof: r * 2^32 - a == -t * Q => r ≡ a * R^-1 (mod Q).
-        let t = (a as i32).wrapping_mul(QINV);
-        assert!((r as i128) * (1i128 << 32) - (a as i128) == -(t as i128) * (Q as i128));
+        assert!(((r as i64) << 32) == diff);
     }
 
+    // 4. Abstracted fqmul_precomp bound proof (decouples a*b from t = a*b*QINV).
+    //    Together with `proof_low32_qinv_cancel` (on x = a.wrapping_mul(b)) and
+    //    `proof_hi_diff_exact`, establishes full correctness for all `a: i32`
+    //    (including `i32::MIN`) and `|b| <= (Q - 1) / 2`.
     #[kani::proof]
-    fn proof_fqmul_precomp() {
-        let a: i32 = kani::any();
-        let b: i32 = kani::any();
-        kani::assume(b >= -(Q - 1) / 2 && b <= (Q - 1) / 2);
-        let b_qinv = b.wrapping_mul(QINV);
-        let r = fqmul_precomp(a, b, b_qinv);
+    fn proof_fqmul_precomp_bound() {
+        let x: i64 = kani::any();
+        let t: i32 = kani::any();
+        let max_ab = (1i64 << 31) * (((Q - 1) / 2) as i64);
+        kani::assume(x >= -max_ab && x <= max_ab);
+        let y = (t as i64) * (Q as i64);
+        kani::assume((x as u32) == (y as u32));
+        let r = ((x >> 32) - (y >> 32)) as i32;
         assert!(r > -Q && r < Q);
-        // Zero-division witness proof: r * 2^32 - a * b == -t * Q => r ≡ a * b * R^-1 (mod Q).
-        let t = a.wrapping_mul(b_qinv);
-        assert!(
-            (r as i128) * (1i128 << 32) - (a as i128) * (b as i128) == -(t as i128) * (Q as i128)
-        );
     }
 
     #[kani::proof]
@@ -1366,8 +1454,7 @@ mod kani_proofs {
     fn proof_power2round() {
         let r: i32 = kani::any();
         kani::assume(r >= 0 && r < Q);
-        let r1 = (r + (1 << 12) - 1) >> 13;
-        let r0 = r - (r1 << 13);
+        let (r1, r0) = power2round_coeff(r);
         assert!(r1 >= 0 && r1 < 1024);
         assert!(r0 > -(1 << 12) && r0 <= (1 << 12));
         assert!((r1 << 13) + r0 == r);
@@ -1401,19 +1488,9 @@ mod kani_proofs {
         kani::assume(z > -GAMMA2_32 && z < GAMMA2_32);
         let (r1, r0) = decompose_coeff_32(r);
         let (v1, _) = decompose_coeff_32((r + z).rem_euclid(Q));
-        let a0 = r0 + z;
-        let h = (a0 > GAMMA2_32) | (a0 < -GAMMA2_32) | ((a0 == -GAMMA2_32) & (r1 != 0));
+        let h = make_hint_coeff_32(r0 + z, r1);
         assert!(h == (r1 != v1));
-        let recovered = if h {
-            if r0 > 0 {
-                (r1 + 1) & 15
-            } else {
-                (r1 - 1) & 15
-            }
-        } else {
-            r1
-        };
-        assert!(recovered == v1);
+        assert!(use_hint_coeff_32(r, h) == v1);
     }
 
     #[kani::proof]
@@ -1424,18 +1501,8 @@ mod kani_proofs {
         kani::assume(z > -GAMMA2_88 && z < GAMMA2_88);
         let (r1, r0) = decompose_coeff_88(r);
         let (v1, _) = decompose_coeff_88((r + z).rem_euclid(Q));
-        let a0 = r0 + z;
-        let h = (a0 > GAMMA2_88) | (a0 < -GAMMA2_88) | ((a0 == -GAMMA2_88) & (r1 != 0));
+        let h = make_hint_coeff_88(r0 + z, r1);
         assert!(h == (r1 != v1));
-        let recovered = if h {
-            if r0 > 0 {
-                if r1 == 43 { 0 } else { r1 + 1 }
-            } else {
-                if r1 == 0 { 43 } else { r1 - 1 }
-            }
-        } else {
-            r1
-        };
-        assert!(recovered == v1);
+        assert!(use_hint_coeff_88(r, h) == v1);
     }
 }

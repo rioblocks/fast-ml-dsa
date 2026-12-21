@@ -25,7 +25,98 @@ use {
 };
 
 #[cfg(feature = "zeroize")]
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing as Scratch};
+
+#[cfg(not(feature = "zeroize"))]
+#[repr(transparent)]
+struct Scratch<T>(T);
+
+#[cfg(not(feature = "zeroize"))]
+impl<T> Scratch<T> {
+    #[inline(always)]
+    const fn new(value: T) -> Self {
+        Self(value)
+    }
+}
+
+#[cfg(not(feature = "zeroize"))]
+impl<T> core::ops::Deref for Scratch<T> {
+    type Target = T;
+    #[inline(always)]
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+#[cfg(not(feature = "zeroize"))]
+impl<T> core::ops::DerefMut for Scratch<T> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0
+    }
+}
+
+/// Panic-safe stack scratch container for `try_raw_sign_mu`.
+struct SignScratch<P: MlDsaParams> {
+    rhopp: [u8; 64],
+    c_tilde: [u8; 64],
+    w1_buf: P::W1Packed,
+    y: P::VecL,
+    y_hat_or_z: P::VecL,
+    w_poly: Poly,
+    w1: P::VecK,
+    w0_or_r0: P::VecK,
+    ct0: Poly,
+    c: Poly,
+    tmp: Poly,
+    h_in: Poly,
+}
+
+impl<P: MlDsaParams> SignScratch<P> {
+    #[inline]
+    fn zeroed() -> Self {
+        Self {
+            rhopp: [0u8; 64],
+            c_tilde: [0u8; 64],
+            w1_buf: P::zero_w1_packed(),
+            y: P::zero_vec_l(),
+            y_hat_or_z: P::zero_vec_l(),
+            w_poly: Poly::ZERO,
+            w1: P::zero_vec_k(),
+            w0_or_r0: P::zero_vec_k(),
+            ct0: Poly::ZERO,
+            c: Poly::ZERO,
+            tmp: Poly::ZERO,
+            h_in: Poly::ZERO,
+        }
+    }
+}
+
+#[cfg(feature = "zeroize")]
+impl<P: MlDsaParams> Drop for SignScratch<P> {
+    fn drop(&mut self) {
+        self.rhopp.zeroize();
+        self.c_tilde.zeroize();
+        self.w1_buf.as_mut().zeroize();
+        for p in self.y.as_mut() {
+            p.zeroize();
+        }
+        for p in self.y_hat_or_z.as_mut() {
+            p.zeroize();
+        }
+        self.w_poly.zeroize();
+        for p in self.w1.as_mut() {
+            p.zeroize();
+        }
+        for p in self.w0_or_r0.as_mut() {
+            p.zeroize();
+        }
+        self.ct0.zeroize();
+        self.c.zeroize();
+        self.tmp.zeroize();
+        self.h_in.zeroize();
+    }
+}
 
 /// ML-DSA signing key (private seed + expanded signing state + packed `t1`).
 ///
@@ -138,7 +229,7 @@ impl<P: MlDsaParams> KeyExport for SigningKey<P> {
 #[cfg(feature = "rand_core")]
 impl<P: MlDsaParams> Generate for SigningKey<P> {
     fn try_generate_from_rng<R: TryCryptoRng + ?Sized>(rng: &mut R) -> Result<Self, R::Error> {
-        let seed = Seed::try_generate_from_rng(rng)?;
+        let seed = Scratch::new(Seed::try_generate_from_rng(rng)?);
         Ok(Self::from_seed(&seed))
     }
 }
@@ -235,36 +326,40 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
     }
 
     fn init_from_seed_into(esk: &mut Self, xi: &Seed, t1_packed: &mut P::T1Packed) {
-        let mut seedbuf = [0u8; 128];
-        keccak::shake256_3(xi.as_slice(), &[P::K as u8], &[P::L as u8], &mut seedbuf);
+        let mut seedbuf = Scratch::new([0u8; 128]);
+        keccak::shake256_3(
+            xi.as_slice(),
+            &[P::K as u8],
+            &[P::L as u8],
+            seedbuf.as_mut_slice(),
+        );
         let mut rho = [0u8; 32];
-        let mut rhop = [0u8; 64];
-        let mut k_bytes = [0u8; 32];
+        let mut rhop = Scratch::new([0u8; 64]);
+        let mut k_bytes = Scratch::new([0u8; 32]);
         rho.copy_from_slice(&seedbuf[..32]);
         rhop.copy_from_slice(&seedbuf[32..96]);
         k_bytes.copy_from_slice(&seedbuf[96..128]);
-        #[cfg(feature = "zeroize")]
-        seedbuf.zeroize();
+        drop(seedbuf);
 
         esk.rho = B32::from(rho);
-        esk.k = B32::from(k_bytes);
-        #[cfg(feature = "zeroize")]
-        k_bytes.zeroize();
+        esk.k = B32::from(*k_bytes);
+        drop(k_bytes);
 
         expand_a_into::<P>(&rho, esk.a_hat.as_mut());
         expand_s_into::<P>(&rhop, esk.s1_hat.as_mut(), esk.s2_hat.as_mut());
-        #[cfg(feature = "zeroize")]
-        rhop.zeroize();
+        drop(rhop);
 
         // Transform s1 -> s1_hat first; leave s2 untransformed until after adding to A*s1.
         for p in esk.s1_hat.as_mut() {
             simd::ntt(p);
         }
 
-        let mut w_row = Poly::ZERO;
-        let mut sum_row = Poly::ZERO;
-        let mut t1_row = Poly::ZERO;
-        let mut t0_row = Poly::ZERO;
+        let (mut w_row, mut sum_row, mut t1_row, mut t0_row) = (
+            Scratch::new(Poly::ZERO),
+            Scratch::new(Poly::ZERO),
+            Scratch::new(Poly::ZERO),
+            Scratch::new(Poly::ZERO),
+        );
         let a_rows = esk.a_hat.as_ref();
         for i in 0..P::K {
             let row = &a_rows[i * P::L..(i + 1) * P::L];
@@ -281,15 +376,9 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
             simd::power2round(&sum_row, &mut t1_row, &mut t0_row);
             packing::pack_t1(&t1_row, &mut t1_packed.as_mut()[i * 320..(i + 1) * 320]);
             simd::ntt(&mut t0_row);
-            esk.t0_hat.as_mut()[i] = t0_row;
+            esk.t0_hat.as_mut()[i] = *t0_row;
         }
-        #[cfg(feature = "zeroize")]
-        {
-            w_row.zeroize();
-            sum_row.zeroize();
-            t1_row.zeroize();
-            t0_row.zeroize();
-        }
+        drop((w_row, sum_row, t1_row, t0_row));
 
         let mut tr = [0u8; 64];
         keccak::shake256_2(&rho, t1_packed.as_ref(), &mut tr);
@@ -323,30 +412,24 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
 
     #[inline(never)]
     fn try_raw_sign_mu(&self, mu: &B64, rnd: &B32) -> Result<Signature<P>, Error> {
-        let mut rhopp = [0u8; 64];
-        keccak::shake256_3(self.k.as_slice(), rnd.as_slice(), mu.as_slice(), &mut rhopp);
-
-        // Compact L1D-friendly scratch layout (~28 KB max for ML-DSA-87):
+        // Compact L1D-friendly scratch layout (~28 KB max for ML-DSA-87), wiped on Drop
+        // (including panic unwind) when feature `zeroize` is enabled:
         // - `y_hat` is reused as `z` after step 3.
         // - `w_poly` is decomposed immediately per row into `(w1[i], w0[i])`.
         // - `w0` is overwritten in place with `r0 = w0 - cs2` in step 6.
-        let mut y = P::zero_vec_l();
-        let mut y_hat_or_z = P::zero_vec_l();
-        let mut w_poly = Poly::ZERO;
-        let mut w1 = P::zero_vec_k();
-        let mut w0_or_r0 = P::zero_vec_k();
-        let mut w1_buf = P::zero_w1_packed();
-        let mut ct0 = Poly::ZERO;
-        let mut c = Poly::ZERO;
-        let mut tmp = Poly::ZERO;
-        let mut h_in = Poly::ZERO;
+        let mut s = SignScratch::<P>::zeroed();
+        keccak::shake256_3(
+            self.k.as_slice(),
+            rnd.as_slice(),
+            mu.as_slice(),
+            &mut s.rhopp,
+        );
 
         let mut sig_bytes = EncodedSignature::<P>::default();
         let c_tilde_len = P::LAMBDA;
         let z_total_len = P::L * P::Z_POLY_BYTES;
         let hint_off = c_tilde_len + z_total_len;
 
-        let mut c_tilde = [0u8; 64];
         let a_rows = self.a_hat.as_ref();
 
         let gamma1_minus_beta = P::GAMMA1 - P::BETA;
@@ -356,49 +439,61 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
         let max_kappa = u16::MAX - (P::L as u16 - 1);
         let mut kappa = 0u16;
 
-        let result = loop {
+        loop {
             // 1. Expand masking vector y (single batched 8-way SHAKE256 + unpack).
-            expand_mask_into::<P>(&rhopp, kappa, y.as_mut());
+            expand_mask_into::<P>(&s.rhopp, kappa, s.y.as_mut());
 
             // 2. Compute y_hat = NTT(y).
             for j in 0..P::L {
-                y_hat_or_z.as_mut()[j] = y.as_ref()[j];
-                simd::ntt(&mut y_hat_or_z.as_mut()[j]);
+                s.y_hat_or_z.as_mut()[j] = s.y.as_ref()[j];
+                simd::ntt(&mut s.y_hat_or_z.as_mut()[j]);
             }
 
             // 3. Compute w = inv_ntt_tomont(A_hat * y_hat), caddq, fused decompose -> (w1, w0), and pack w1.
             for i in 0..P::K {
                 let row = &a_rows[i * P::L..(i + 1) * P::L];
-                simd::pointwise_mul_acc(row, y_hat_or_z.as_ref(), &mut w_poly);
-                simd::inv_ntt_tomont(&mut w_poly);
-                simd::caddq_poly(&mut w_poly);
+                simd::pointwise_mul_acc(row, s.y_hat_or_z.as_ref(), &mut s.w_poly);
+                simd::inv_ntt_tomont(&mut s.w_poly);
+                simd::caddq_poly(&mut s.w_poly);
                 if P::GAMMA2 == crate::poly::GAMMA2_32 {
-                    simd::decompose_32(&w_poly, &mut w1.as_mut()[i], &mut w0_or_r0.as_mut()[i]);
+                    simd::decompose_32(
+                        &s.w_poly,
+                        &mut s.w1.as_mut()[i],
+                        &mut s.w0_or_r0.as_mut()[i],
+                    );
                     simd::pack_w1_4(
-                        &w1.as_ref()[i],
-                        &mut w1_buf.as_mut()[i * 128..(i + 1) * 128],
+                        &s.w1.as_ref()[i],
+                        &mut s.w1_buf.as_mut()[i * 128..(i + 1) * 128],
                     );
                 } else {
-                    simd::decompose_88(&w_poly, &mut w1.as_mut()[i], &mut w0_or_r0.as_mut()[i]);
+                    simd::decompose_88(
+                        &s.w_poly,
+                        &mut s.w1.as_mut()[i],
+                        &mut s.w0_or_r0.as_mut()[i],
+                    );
                     simd::pack_w1_6(
-                        &w1.as_ref()[i],
-                        &mut w1_buf.as_mut()[i * 192..(i + 1) * 192],
+                        &s.w1.as_ref()[i],
+                        &mut s.w1_buf.as_mut()[i * 192..(i + 1) * 192],
                     );
                 }
             }
 
             // 4. Compute challenge hash c_tilde = H(mu || w1_packed) and sample c_hat = NTT(SampleInBall(c_tilde)).
-            keccak::shake256_2(mu.as_slice(), w1_buf.as_ref(), &mut c_tilde[..c_tilde_len]);
-            sample_in_ball(&c_tilde[..c_tilde_len], P::TAU, &mut c);
-            simd::ntt(&mut c);
+            keccak::shake256_2(
+                mu.as_slice(),
+                s.w1_buf.as_ref(),
+                &mut s.c_tilde[..c_tilde_len],
+            );
+            sample_in_ball(&s.c_tilde[..c_tilde_len], P::TAU, &mut s.c);
+            simd::ntt(&mut s.c);
 
             // 5. Compute z = y + c*s1 directly into y_hat_or_z and EARLY-REJECT if ||z||_inf >= gamma1 - beta.
             let mut z_reject = false;
             for j in 0..P::L {
-                simd::pointwise_mul(&c, &self.s1_hat.as_ref()[j], &mut tmp);
-                simd::inv_ntt_tomont(&mut tmp);
-                let zj = &mut y_hat_or_z.as_mut()[j];
-                simd::poly_add(&y.as_ref()[j], &tmp, zj);
+                simd::pointwise_mul(&s.c, &self.s1_hat.as_ref()[j], &mut s.tmp);
+                simd::inv_ntt_tomont(&mut s.tmp);
+                let zj = &mut s.y_hat_or_z.as_mut()[j];
+                simd::poly_add(&s.y.as_ref()[j], &s.tmp, zj);
                 simd::reduce32_poly(zj);
                 z_reject |= simd::chknorm(zj, gamma1_minus_beta);
             }
@@ -406,12 +501,12 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
                 // 6. Compute r0 = w0 - c*s2 in place inside w0_or_r0 and reject if ||r0||_inf >= gamma2 - beta.
                 let mut r0_reject = false;
                 for i in 0..P::K {
-                    simd::pointwise_mul(&c, &self.s2_hat.as_ref()[i], &mut tmp);
-                    simd::inv_ntt_tomont(&mut tmp);
-                    simd::poly_sub(&w0_or_r0.as_ref()[i], &tmp, &mut w_poly);
-                    simd::reduce32_poly(&mut w_poly);
-                    r0_reject |= simd::chknorm(&w_poly, gamma2_minus_beta);
-                    w0_or_r0.as_mut()[i] = w_poly;
+                    simd::pointwise_mul(&s.c, &self.s2_hat.as_ref()[i], &mut s.tmp);
+                    simd::inv_ntt_tomont(&mut s.tmp);
+                    simd::poly_sub(&s.w0_or_r0.as_ref()[i], &s.tmp, &mut s.w_poly);
+                    simd::reduce32_poly(&mut s.w_poly);
+                    r0_reject |= simd::chknorm(&s.w_poly, gamma2_minus_beta);
+                    s.w0_or_r0.as_mut()[i] = s.w_poly;
                 }
                 if !r0_reject {
                     // 7. Compute ct0, check ||ct0||_inf < gamma2, and construct packed hint directly.
@@ -421,25 +516,25 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
                     let mut ok = true;
 
                     for i in 0..P::K {
-                        simd::pointwise_mul(&c, &self.t0_hat.as_ref()[i], &mut ct0);
-                        simd::inv_ntt_tomont(&mut ct0);
-                        simd::reduce32_poly(&mut ct0);
-                        if simd::chknorm(&ct0, gamma2) {
+                        simd::pointwise_mul(&s.c, &self.t0_hat.as_ref()[i], &mut s.ct0);
+                        simd::inv_ntt_tomont(&mut s.ct0);
+                        simd::reduce32_poly(&mut s.ct0);
+                        if simd::chknorm(&s.ct0, gamma2) {
                             ok = false;
                             break;
                         }
-                        simd::poly_add(&w0_or_r0.as_ref()[i], &ct0, &mut h_in);
+                        simd::poly_add(&s.w0_or_r0.as_ref()[i], &s.ct0, &mut s.h_in);
                         let added = if P::GAMMA2 == crate::poly::GAMMA2_32 {
                             simd::make_hint_32(
-                                &h_in,
-                                &w1.as_ref()[i],
+                                &s.h_in,
+                                &s.w1.as_ref()[i],
                                 &mut hint_slice[..P::OMEGA],
                                 written,
                             )
                         } else {
                             simd::make_hint_88(
-                                &h_in,
-                                &w1.as_ref()[i],
+                                &s.h_in,
+                                &s.w1.as_ref()[i],
                                 &mut hint_slice[..P::OMEGA],
                                 written,
                             )
@@ -454,16 +549,16 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
 
                     if ok {
                         let out = sig_bytes.as_mut_slice();
-                        out[..c_tilde_len].copy_from_slice(&c_tilde[..c_tilde_len]);
+                        out[..c_tilde_len].copy_from_slice(&s.c_tilde[..c_tilde_len]);
                         if P::Z_POLY_BYTES == 576 {
                             for j in 0..P::L {
                                 let off = c_tilde_len + j * 576;
-                                simd::pack_z18(&y_hat_or_z.as_ref()[j], &mut out[off..off + 576]);
+                                simd::pack_z18(&s.y_hat_or_z.as_ref()[j], &mut out[off..off + 576]);
                             }
                         } else {
                             for j in 0..P::L {
                                 let off = c_tilde_len + j * 640;
-                                simd::pack_z20(&y_hat_or_z.as_ref()[j], &mut out[off..off + 640]);
+                                simd::pack_z20(&s.y_hat_or_z.as_ref()[j], &mut out[off..off + 640]);
                             }
                         }
                         break Ok(Signature::from_valid_bytes(sig_bytes));
@@ -475,33 +570,7 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
                 Some(next) if next <= max_kappa => kappa = next,
                 _ => break Err(Error::new()),
             }
-        };
-
-        #[cfg(feature = "zeroize")]
-        {
-            rhopp.zeroize();
-            c_tilde.zeroize();
-            w1_buf.as_mut().zeroize();
-            for p in y.as_mut() {
-                p.zeroize();
-            }
-            for p in y_hat_or_z.as_mut() {
-                p.zeroize();
-            }
-            w_poly.zeroize();
-            for p in w1.as_mut() {
-                p.zeroize();
-            }
-            for p in w0_or_r0.as_mut() {
-                p.zeroize();
-            }
-            ct0.zeroize();
-            c.zeroize();
-            tmp.zeroize();
-            h_in.zeroize();
         }
-
-        result
     }
 
     /// Randomized `ML-DSA.Sign` (FIPS 204 Algorithm 2).
@@ -528,7 +597,7 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
         if ctx.len() > 255 {
             return Err(Error::new());
         }
-        let mut rnd = B32::default();
+        let mut rnd = Scratch::new(B32::default());
         rng.try_fill_bytes(&mut rnd).map_err(|_| Error::new())?;
         let mu = MuBuilder::new(self.tr.as_slice(), ctx).message(Mp);
         self.try_raw_sign_mu(&mu, &rnd)
@@ -544,7 +613,7 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
         mu: &B64,
         rng: &mut R,
     ) -> Result<Signature<P>, Error> {
-        let mut rnd = B32::default();
+        let mut rnd = Scratch::new(B32::default());
         rng.try_fill_bytes(&mut rnd).map_err(|_| Error::new())?;
         self.try_raw_sign_mu(mu, &rnd)
     }
@@ -578,41 +647,40 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
     #[must_use]
     pub fn verifying_key(&self) -> VerifyingKey<P> {
         let mut t1_packed = P::zero_t1_packed();
-        let mut w_row = Poly::ZERO;
-        let mut sum_row = Poly::ZERO;
-        let mut t1_row = Poly::ZERO;
-        let mut t0_row = Poly::ZERO;
+        let (mut w_row, mut sum_row, mut t1_row, mut t0_row, mut s2_row) = (
+            Scratch::new(Poly::ZERO),
+            Scratch::new(Poly::ZERO),
+            Scratch::new(Poly::ZERO),
+            Scratch::new(Poly::ZERO),
+            Scratch::new(Poly::ZERO),
+        );
         let a_rows = self.a_hat.as_ref();
         for i in 0..P::K {
             let row = &a_rows[i * P::L..(i + 1) * P::L];
             simd::pointwise_mul_acc(row, self.s1_hat.as_ref(), &mut w_row);
             simd::inv_ntt_tomont(&mut w_row);
-            let mut s2_row = self.s2_hat.as_ref()[i];
+            *s2_row = self.s2_hat.as_ref()[i];
             simd::inv_ntt_std(&mut s2_row);
             simd::poly_add(&w_row, &s2_row, &mut sum_row);
             simd::caddq_poly(&mut sum_row);
             simd::power2round(&sum_row, &mut t1_row, &mut t0_row);
             packing::pack_t1(&t1_row, &mut t1_packed.as_mut()[i * 320..(i + 1) * 320]);
-            #[cfg(feature = "zeroize")]
-            s2_row.zeroize();
         }
-        #[cfg(feature = "zeroize")]
-        {
-            w_row.zeroize();
-            sum_row.zeroize();
-            t1_row.zeroize();
-            t0_row.zeroize();
-        }
+        drop((w_row, sum_row, t1_row, t0_row, s2_row));
         let mut tr = [0u8; 64];
         keccak::shake256_2(self.rho.as_slice(), t1_packed.as_ref(), &mut tr);
         VerifyingKey::from_parts(self.rho, &t1_packed, B64::from(tr), &self.a_hat)
     }
 
-    /// DEPRECATED: decode an expanded signing key from FIPS 204 Algorithm 25 bytes.
-    #[deprecated(since = "0.1.0", note = "use `ExpandedSigningKey::from_seed` instead")]
+    /// Decode and validate an expanded signing key from FIPS 204 Algorithm 25 bytes.
+    ///
+    /// Checks all `s1` and `s2` coefficients lie in `[-η, η]` in constant time without
+    /// early exit. Returns [`Error`] if any coefficient is out of range (any partially
+    /// decoded key state is zeroized on drop when feature `zeroize` is enabled).
+    ///
+    /// Note: prefer seed-based keys ([`ExpandedSigningKey::from_seed`]) for new code.
     #[inline(never)]
-    #[must_use]
-    pub fn from_expanded(enc: &ExpandedSigningKeyBytes<P>) -> Self {
+    pub fn try_from_expanded(enc: &ExpandedSigningKeyBytes<P>) -> Result<Self, Error> {
         let mut esk = Self::zeroed();
         let bytes = enc.as_slice();
         let mut rho = [0u8; 32];
@@ -625,13 +693,14 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
         let s2_off = s1_off + P::L * P::ETA_POLY_BYTES;
         let t0_off = s2_off + P::K * P::ETA_POLY_BYTES;
 
+        let mut bad = 0u32;
         for j in 0..P::L {
             let p = &mut esk.s1_hat.as_mut()[j];
             let sl = &bytes[s1_off + j * P::ETA_POLY_BYTES..s1_off + (j + 1) * P::ETA_POLY_BYTES];
             if P::ETA == 2 {
-                packing::unpack_eta2(sl, p);
+                bad |= packing::unpack_eta2_checked(sl, p);
             } else {
-                packing::unpack_eta4(sl, p);
+                bad |= packing::unpack_eta4_checked(sl, p);
             }
             simd::ntt(p);
         }
@@ -639,11 +708,14 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
             let p = &mut esk.s2_hat.as_mut()[i];
             let sl = &bytes[s2_off + i * P::ETA_POLY_BYTES..s2_off + (i + 1) * P::ETA_POLY_BYTES];
             if P::ETA == 2 {
-                packing::unpack_eta2(sl, p);
+                bad |= packing::unpack_eta2_checked(sl, p);
             } else {
-                packing::unpack_eta4(sl, p);
+                bad |= packing::unpack_eta4_checked(sl, p);
             }
             simd::ntt(p);
+        }
+        if bad != 0 {
+            return Err(Error::new());
         }
         for i in 0..P::K {
             let p = &mut esk.t0_hat.as_mut()[i];
@@ -653,7 +725,19 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
         }
 
         expand_a_into::<P>(&rho, esk.a_hat.as_mut());
-        esk
+        Ok(esk)
+    }
+
+    /// DEPRECATED: decode an expanded signing key from FIPS 204 Algorithm 25 bytes.
+    ///
+    /// # Panics
+    /// Panics if any `s1` or `s2` coefficient lies outside `[-η, η]` (matches `ml-dsa` 0.1.3).
+    #[deprecated(since = "0.1.0", note = "use `ExpandedSigningKey::from_seed` instead")]
+    #[inline(never)]
+    #[must_use]
+    pub fn from_expanded(enc: &ExpandedSigningKeyBytes<P>) -> Self {
+        Self::try_from_expanded(enc)
+            .expect("invalid expanded signing key: s1/s2 coefficient out of range")
     }
 
     /// DEPRECATED: encode an expanded signing key to FIPS 204 Algorithm 24 bytes.
@@ -670,8 +754,9 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
         let s2_off = s1_off + P::L * P::ETA_POLY_BYTES;
         let t0_off = s2_off + P::K * P::ETA_POLY_BYTES;
 
+        let mut p = Scratch::new(Poly::ZERO);
         for j in 0..P::L {
-            let mut p = self.s1_hat.as_ref()[j];
+            *p = self.s1_hat.as_ref()[j];
             simd::inv_ntt_std(&mut p);
             let dst = &mut bytes[s1_off + j * P::ETA_POLY_BYTES..s1_off + (j + 1) * P::ETA_POLY_BYTES];
             if P::ETA == 2 {
@@ -679,11 +764,9 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
             } else {
                 packing::pack_eta4(&p, dst);
             }
-            #[cfg(feature = "zeroize")]
-            p.zeroize();
         }
         for i in 0..P::K {
-            let mut p = self.s2_hat.as_ref()[i];
+            *p = self.s2_hat.as_ref()[i];
             simd::inv_ntt_std(&mut p);
             let dst = &mut bytes[s2_off + i * P::ETA_POLY_BYTES..s2_off + (i + 1) * P::ETA_POLY_BYTES];
             if P::ETA == 2 {
@@ -691,15 +774,11 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
             } else {
                 packing::pack_eta4(&p, dst);
             }
-            #[cfg(feature = "zeroize")]
-            p.zeroize();
         }
         for i in 0..P::K {
-            let mut p = self.t0_hat.as_ref()[i];
+            *p = self.t0_hat.as_ref()[i];
             simd::inv_ntt_std(&mut p);
             packing::pack_t0(&p, &mut bytes[t0_off + i * 416..t0_off + (i + 1) * 416]);
-            #[cfg(feature = "zeroize")]
-            p.zeroize();
         }
         out
     }

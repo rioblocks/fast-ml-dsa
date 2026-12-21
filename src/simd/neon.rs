@@ -603,8 +603,8 @@ pub(crate) unsafe fn pointwise_mul_neon(a: &Poly, b: &Poly, out: &mut Poly) {
 
 #[target_feature(enable = "neon")]
 pub(crate) unsafe fn pointwise_mul_acc_neon(row: &[Poly], vec: &[Poly], out: &mut Poly) {
-    debug_assert_eq!(row.len(), vec.len());
-    debug_assert!(row.len() <= 8);
+    assert_eq!(row.len(), vec.len());
+    assert!(row.len() <= 8);
     // SAFETY: NEON is enabled; row.len() == vec.len() and i + 4 <= 256.
     unsafe {
         let q = vdup_n_s32(Q);
@@ -634,8 +634,8 @@ pub(crate) unsafe fn pointwise_mul_acc_sub_neon(
     t1_2d: &Poly,
     out: &mut Poly,
 ) {
-    debug_assert_eq!(row.len(), vec.len());
-    debug_assert!(row.len() <= 7);
+    assert_eq!(row.len(), vec.len());
+    assert!(row.len() <= 7);
     // SAFETY: NEON is enabled; row.len() == vec.len() and i + 4 <= 256.
     unsafe {
         let q = vdup_n_s32(Q);
@@ -815,8 +815,12 @@ unsafe fn make_hint_neon(
     }
 }
 
+/// Apply sparse hint indices to `a` (in `[0, Q)`) and write `w1` for `gamma2 = (q - 1) / 32`.
+///
+/// Precondition: `hint_indices` must be strictly increasing (`hint_indices.windows(2).all(|w| w[0] < w[1])`).
 #[target_feature(enable = "neon")]
 pub(crate) unsafe fn use_hint_32_neon(a: &Poly, hint_indices: &[u8], out: &mut Poly) {
+    debug_assert!(hint_indices.windows(2).all(|w| w[0] < w[1]));
     // SAFETY: NEON is enabled; hmask is 256 elements and i ranges over 0..256 in steps of 4.
     unsafe {
         let mut hmask = [0u32; 256];
@@ -841,8 +845,12 @@ pub(crate) unsafe fn use_hint_32_neon(a: &Poly, hint_indices: &[u8], out: &mut P
     }
 }
 
+/// Apply sparse hint indices to `a` (in `[0, Q)`) and write `w1` for `gamma2 = (q - 1) / 88`.
+///
+/// Precondition: `hint_indices` must be strictly increasing (`hint_indices.windows(2).all(|w| w[0] < w[1])`).
 #[target_feature(enable = "neon")]
 pub(crate) unsafe fn use_hint_88_neon(a: &Poly, hint_indices: &[u8], out: &mut Poly) {
+    debug_assert!(hint_indices.windows(2).all(|w| w[0] < w[1]));
     // SAFETY: NEON is enabled; hmask is 256 elements and i ranges over 0..256 in steps of 4.
     unsafe {
         let mut hmask = [0u32; 256];
@@ -867,16 +875,23 @@ pub(crate) unsafe fn use_hint_88_neon(a: &Poly, hint_indices: &[u8], out: &mut P
     }
 }
 
+/// Branchless constant-time norm check: returns `true` iff any `|p[i]| >= bound` (including `i32::MIN`).
+///
+/// Panics if `bound < 1 || bound >= (1 << 30)`.
 #[target_feature(enable = "neon")]
 pub(crate) unsafe fn chknorm_neon(p: &Poly, bound: i32) -> bool {
+    assert!(bound >= 1 && bound < (1 << 30));
     // SAFETY: NEON is enabled; i ranges over 0..256 in steps of 4.
     unsafe {
         let bm1 = vdupq_n_s32(bound - 1);
+        let thresh = vdupq_n_u32((2 * bound - 1) as u32);
         let mut bad = vdupq_n_u32(0);
         for i in (0..256).step_by(4) {
             let v = vld1q_s32(p.0.as_ptr().add(i));
-            let abs = vabsq_s32(v);
-            bad = vorrq_u32(bad, vcgtq_s32(abs, bm1));
+            bad = vorrq_u32(
+                bad,
+                vcgeq_u32(vreinterpretq_u32_s32(vaddq_s32(v, bm1)), thresh),
+            );
         }
         vmaxvq_u32(bad) != 0
     }

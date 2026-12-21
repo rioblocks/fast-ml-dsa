@@ -2,11 +2,27 @@
 
 pub(crate) mod scalar;
 
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(
+    feature = "simd",
+    target_arch = "x86_64",
+    any(test, not(fast_ml_dsa_backend = "scalar"))
+))]
 pub(crate) mod avx2;
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(
+    feature = "simd",
+    target_arch = "x86_64",
+    any(
+        test,
+        all(not(fast_ml_dsa_backend = "scalar"), not(fast_ml_dsa_backend = "avx2"))
+    )
+))]
 pub(crate) mod avx512;
-#[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+#[cfg(all(
+    feature = "simd",
+    target_arch = "aarch64",
+    target_feature = "neon",
+    any(test, not(fast_ml_dsa_backend = "scalar"))
+))]
 pub(crate) mod neon;
 
 #[allow(unused_imports)]
@@ -14,9 +30,18 @@ pub(crate) use scalar::{
     SHAKE128_RATE, SHAKE256_RATE, Shake128State, Shake256State, keccak_f1600_x1,
 };
 
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(
+    feature = "simd",
+    target_arch = "x86_64",
+    not(fast_ml_dsa_backend = "scalar"),
+    not(fast_ml_dsa_backend = "avx2")
+))]
 cpufeatures::new!(cpuid_avx512, "avx512f", "avx512vl", "avx512dq", "avx512bw");
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(
+    feature = "simd",
+    target_arch = "x86_64",
+    not(fast_ml_dsa_backend = "scalar")
+))]
 cpufeatures::new!(cpuid_avx2, "avx2");
 
 /// Expand up to 8 SHAKE128 streams (`rho || s[i] || r[i]`, 34 bytes each) for `ExpandA`,
@@ -29,13 +54,25 @@ pub(crate) fn shake128_34_x8_5blk(
     active: usize,
 ) {
     debug_assert!(active <= 8);
-    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    #[cfg(all(
+        feature = "simd",
+        target_arch = "x86_64",
+        not(fast_ml_dsa_backend = "scalar"),
+        not(fast_ml_dsa_backend = "avx2")
+    ))]
     {
         if cpuid_avx512::get() {
             // SAFETY: cpuid_avx512 verified AVX-512F/VL/DQ/BW support.
             unsafe { avx512::shake128_34_x8_5blk(rho, sr, outs, active) };
             return;
         }
+    }
+    #[cfg(all(
+        feature = "simd",
+        target_arch = "x86_64",
+        not(fast_ml_dsa_backend = "scalar")
+    ))]
+    {
         if cpuid_avx2::get() {
             let mut idx = 0usize;
             while idx < active {
@@ -49,7 +86,12 @@ pub(crate) fn shake128_34_x8_5blk(
             return;
         }
     }
-    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+    #[cfg(all(
+        feature = "simd",
+        target_arch = "aarch64",
+        target_feature = "neon",
+        not(fast_ml_dsa_backend = "scalar")
+    ))]
     {
         let mut idx = 0usize;
         while idx < active {
@@ -78,7 +120,12 @@ pub(crate) fn shake256_66_x8_blocks<const BLOCKS: usize, const BUF_LEN: usize>(
     active: usize,
 ) {
     debug_assert!(active <= 8 && outs.len() >= active && BUF_LEN == BLOCKS * SHAKE256_RATE);
-    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    #[cfg(all(
+        feature = "simd",
+        target_arch = "x86_64",
+        not(fast_ml_dsa_backend = "scalar"),
+        not(fast_ml_dsa_backend = "avx2")
+    ))]
     {
         if cpuid_avx512::get() {
             // SAFETY: cpuid_avx512 verified AVX-512F/VL/DQ/BW support.
@@ -87,6 +134,13 @@ pub(crate) fn shake256_66_x8_blocks<const BLOCKS: usize, const BUF_LEN: usize>(
             }
             return;
         }
+    }
+    #[cfg(all(
+        feature = "simd",
+        target_arch = "x86_64",
+        not(fast_ml_dsa_backend = "scalar")
+    ))]
+    {
         if cpuid_avx2::get() {
             let mut idx = 0usize;
             while idx < active {
@@ -107,7 +161,12 @@ pub(crate) fn shake256_66_x8_blocks<const BLOCKS: usize, const BUF_LEN: usize>(
             return;
         }
     }
-    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+    #[cfg(all(
+        feature = "simd",
+        target_arch = "aarch64",
+        target_feature = "neon",
+        not(fast_ml_dsa_backend = "scalar")
+    ))]
     {
         let mut idx = 0usize;
         while idx < active {

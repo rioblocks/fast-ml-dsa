@@ -102,6 +102,8 @@ where
             .as_bytes()
             .try_into()
             .map_err(|_| KeyError::Invalid)?;
+        #[cfg(feature = "zeroize")]
+        let seed = zeroize::Zeroizing::new(seed);
         reader.finish()?;
 
         Ok(SigningKey::from_seed(&seed))
@@ -120,6 +122,8 @@ where
             value: OctetStringRef::new(self.as_seed())?,
         }
         .to_der()?;
+        #[cfg(feature = "zeroize")]
+        let seed_der = zeroize::Zeroizing::new(seed_der);
 
         let private_key = OctetStringRef::new(&seed_der)?;
         let private_key_info = PrivateKeyInfoRef::new(P::ALGORITHM_IDENTIFIER, private_key);

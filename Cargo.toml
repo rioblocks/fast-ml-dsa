@@ -5,19 +5,34 @@ edition = "2024"
 rust-version = "1.89"
 description = "High-performance pure Rust implementation of FIPS 204 ML-DSA with runtime-dispatched AVX-512/AVX2/NEON SIMD and zero-allocation flat storage"
 license = "Apache-2.0 OR MIT"
+readme = "README.md"
+repository = "https://github.com/igorls/fast-ml-dsa"
+documentation = "https://docs.rs/fast-ml-dsa"
 keywords = ["crypto", "signature", "ml-dsa", "fips204", "post-quantum"]
 categories = ["cryptography", "no-std"]
+include = [
+    "src/**",
+    "tests/**",
+    "benches/**",
+    "examples/**",
+    "README.md",
+    "SECURITY.md",
+    "LICENSE-APACHE",
+    "LICENSE-MIT",
+    "Cargo.toml",
+]
 
 [workspace]
 exclude = ["baseline-prof"]
 
 [features]
-default = ["simd", "alloc", "getrandom", "pkcs8"]
+default = ["simd", "alloc", "getrandom", "pkcs8", "zeroize"]
 simd = ["dep:cpufeatures"]
 alloc = [
     "hybrid-array/alloc",
     "pkcs8?/alloc",
     "signature/alloc",
+    "zeroize?/alloc",
 ]
 getrandom = [
     "common/getrandom",
@@ -40,13 +55,15 @@ zeroize = [
 [dependencies]
 common = { package = "crypto-common", version = "0.2", default-features = false }
 const-oid = { version = "0.10", features = ["db"], optional = true }
-cpufeatures = { version = "0.3", optional = true }
 ctutils = { version = "0.4.7", default-features = false }
 hybrid-array = { version = "0.4", features = ["extra-sizes"] }
 pkcs8 = { version = "0.11", optional = true, default-features = false }
 shake = { version = "0.1", default-features = false }
 signature = { version = "3", features = ["digest"], default-features = false }
 zeroize = { version = "1.8.1", optional = true, default-features = false }
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+cpufeatures = { version = "0.3", optional = true }
 
 [dev-dependencies]
 getrandom = { version = "0.4", features = ["sys_rng"] }
@@ -63,4 +80,4 @@ harness = false
 required-features = ["getrandom"]
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(fast_ml_dsa_backend, values("avx2", "scalar"))'] }

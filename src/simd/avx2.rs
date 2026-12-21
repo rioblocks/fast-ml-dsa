@@ -851,7 +851,8 @@ pub(crate) unsafe fn pointwise_mul_avx2(a: &Poly, b: &Poly, out: &mut Poly) {
 
 #[target_feature(enable = "avx2")]
 pub(crate) unsafe fn pointwise_mul_acc_avx2(row: &[Poly], vec: &[Poly], out: &mut Poly) {
-    debug_assert_eq!(row.len(), vec.len());
+    assert_eq!(row.len(), vec.len());
+    assert!(row.len() <= 8);
     // SAFETY: Function requires `avx2`. `row.len() == vec.len()`, all `Poly` buffers are 64-byte aligned.
     unsafe {
         let q = _mm256_set1_epi32(Q);
@@ -922,7 +923,8 @@ pub(crate) unsafe fn pointwise_mul_acc_sub_avx2(
     t1_2d: &Poly,
     out: &mut Poly,
 ) {
-    debug_assert_eq!(row.len(), vec.len());
+    assert_eq!(row.len(), vec.len());
+    assert!(row.len() <= 7);
     // SAFETY: Function requires `avx2`. `row.len() == vec.len()`, all `Poly` buffers are 64-byte aligned.
     unsafe {
         let q = _mm256_set1_epi32(Q);
@@ -1189,8 +1191,12 @@ unsafe fn make_hint_avx2(
     }
 }
 
+/// Apply sparse hint indices to `a` (in `[0, Q)`) and write `w1` for `gamma2 = (q - 1) / 32`.
+///
+/// Precondition: `hint_indices` must be strictly increasing (`hint_indices.windows(2).all(|w| w[0] < w[1])`).
 #[target_feature(enable = "avx2")]
 pub(crate) unsafe fn use_hint_32_avx2(a: &Poly, hint_indices: &[u8], out: &mut Poly) {
+    debug_assert!(hint_indices.windows(2).all(|w| w[0] < w[1]));
     // SAFETY: Function requires `avx2`. `a` and `out` are 64-byte aligned 256-`i32` arrays;
     // `hmask` is a 256-`i32` stack array indexed by `u8` (0..=255) and read via unaligned loads.
     unsafe {
@@ -1216,8 +1222,12 @@ pub(crate) unsafe fn use_hint_32_avx2(a: &Poly, hint_indices: &[u8], out: &mut P
     }
 }
 
+/// Apply sparse hint indices to `a` (in `[0, Q)`) and write `w1` for `gamma2 = (q - 1) / 88`.
+///
+/// Precondition: `hint_indices` must be strictly increasing (`hint_indices.windows(2).all(|w| w[0] < w[1])`).
 #[target_feature(enable = "avx2")]
 pub(crate) unsafe fn use_hint_88_avx2(a: &Poly, hint_indices: &[u8], out: &mut Poly) {
+    debug_assert!(hint_indices.windows(2).all(|w| w[0] < w[1]));
     // SAFETY: Function requires `avx2`. `a` and `out` are 64-byte aligned 256-`i32` arrays;
     // `hmask` is a 256-`i32` stack array indexed by `u8` (0..=255) and read via unaligned loads.
     unsafe {
@@ -1243,17 +1253,22 @@ pub(crate) unsafe fn use_hint_88_avx2(a: &Poly, hint_indices: &[u8], out: &mut P
     }
 }
 
-/// Branchless constant-time norm check: returns `true` iff any `|p[i]| >= bound`.
+/// Branchless constant-time norm check: returns `true` iff any `|p[i]| >= bound` (including `i32::MIN`).
+///
+/// Panics if `bound < 1 || bound >= (1 << 30)`.
 #[target_feature(enable = "avx2")]
 pub(crate) unsafe fn chknorm_avx2(p: &Poly, bound: i32) -> bool {
+    assert!(bound >= 1 && bound < (1 << 30));
     // SAFETY: Function requires `avx2`. `Poly` is 64-byte aligned with 256 `i32`s.
     unsafe {
         let bm1 = _mm256_set1_epi32(bound - 1);
+        let sign = _mm256_set1_epi32(i32::MIN);
+        let thresh = _mm256_set1_epi32((2 * bound - 2) ^ i32::MIN);
         let mut bad = _mm256_setzero_si256();
         for i in (0..256).step_by(8) {
             let v = _mm256_load_si256(p.0.as_ptr().add(i).cast());
-            let abs = _mm256_abs_epi32(v);
-            bad = _mm256_or_si256(bad, _mm256_cmpgt_epi32(abs, bm1));
+            let lhs = _mm256_xor_si256(_mm256_add_epi32(v, bm1), sign);
+            bad = _mm256_or_si256(bad, _mm256_cmpgt_epi32(lhs, thresh));
         }
         _mm256_movemask_epi8(bad) != 0
     }
