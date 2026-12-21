@@ -7,7 +7,7 @@
 //! Drop-in compatible with `ml-dsa` v0.1.3 while delivering:
 //! - Zero heap allocations (`#![no_std]`, flat 64-byte aligned inline storage)
 //! - Runtime-dispatched pure-Rust `core::arch` SIMD (AVX-512, AVX2, NEON) with a safe scalar fallback
-//! - Multi-way batched Keccak-f[1600] (x8 on AVX-512, x4 on AVX2, x2 on NEON)
+//! - Multi-way batched Keccak-f\[1600\] (x8 on AVX-512, x4 on AVX2, x2 on NEON)
 //! - Fast streaming cold verification (`VerifyingKey::verify_encoded`) and one-shot keygen/sign APIs
 
 #[cfg(feature = "alloc")]
@@ -1508,3 +1508,8 @@ mod kani_proofs {
         assert!(use_hint_coeff_88(r, h) == v1);
     }
 }
+
+// Compile and run the README's code blocks as doctests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;

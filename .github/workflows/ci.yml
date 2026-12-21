@@ -172,6 +172,10 @@ jobs:
       - name: Check --no-default-features on Rust 1.89
         run: cargo check --no-default-features
 
+      # Dead stack copies depend on code generation, so test the oldest supported compiler too.
+      - name: Dead-stack residue test on Rust 1.89
+        run: cargo test --release --all-features --test zeroize_stack
+
   kani:
     name: Kani formal verification
     runs-on: ubuntu-latest

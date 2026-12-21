@@ -42,7 +42,8 @@ assert!(vk.verify(b"hello fips 204", &sig).is_ok());
 use fast_ml_dsa::{MlDsa65, Seed, SigningKey, VerifyingKey};
 
 let seed = Seed::from([0x42u8; 32]);
-let (pk_bytes, sk) = SigningKey::<MlDsa65>::generate_keypair_encoded(&seed);
+let sk = SigningKey::<MlDsa65>::from_seed(&seed);
+let pk_bytes = sk.verifying_key_encoded();
 let sig = sk.expanded_key().sign_deterministic(b"message", b"context").unwrap();
 let sig_bytes = sig.encode();
 
@@ -79,7 +80,7 @@ All ratios below are `other / fast` (>1.00× means `fast-ml-dsa` is faster).
 
 ### Current Build: Default Features (`zeroize` On) vs. Without `zeroize` (Zen 5 AVX-512)
 
-Measured back-to-back on this workstation (`AMD Ryzen 9 9950X3D`, Windows, portable default dispatch, no `target-cpu=native`, median µs; shared workstation, so small run-to-run variance applies; the redundant `scrub_stack` helper was removed in this release):
+Measured back-to-back on an `AMD Ryzen 9 9950X3D` (Windows, portable default dispatch, no `target-cpu=native`, median µs; the machine was not otherwise idle, so small run-to-run variance applies; the redundant `scrub_stack` helper was removed in this release):
 
 | Level | Operation | Default (`zeroize` on) | Without `zeroize` | `fast` vs `ml-dsa 0.1.3` | `fast` vs `libcrux 0.0.13` |
 |---|---|---:|---:|---:|---:|
@@ -222,10 +223,10 @@ No statistical timing test (`dudect`, `ctgrind`, or similar) has been run agains
 `zeroize` is **enabled by default** and wipes:
 - Key structs (`SigningKey`, `ExpandedSigningKey`) in place on drop, including `xi`, `K`, `s1_hat`, `s2_hat`, `t0_hat`, `rho`, and `tr`.
 - Keccak sponge states and temporary signing/sampling/PKCS#8 buffers via in-place `Zeroizing` drop guards (no `drop(guard)` moves) and panic-safe cleanup (`SeedWipeGuard`).
-- Dead stack frames at **`opt-level = 1`, `2`, `3`, and `"s"`** via flat-return construction and in-place `SigningKey::clone`, verified at **full 16-byte density** by `tests/zeroize_stack.rs` (21 operations × 3 parameter sets = **63/63 clean**, including `SigningKey::clone`, `try_generate_from_rng`, `sign_randomized`, and `*_into`) on Windows and x86-64 Linux (CI enforces `opt-level = 2`, `3`, and `"s"`).
+- Dead stack frames at **`opt-level = 1`, `2`, `3`, and `"s"`** via flat-return construction in never-inlined constructors (including `SigningKey::clone`), verified at **full 16-byte density** by `tests/zeroize_stack.rs` (21 operations × 3 parameter sets = **63/63 clean**, including `SigningKey::clone`, `try_generate_from_rng`, `sign_randomized`, and `*_into`) on Windows (Rust 1.100) and x86-64 Linux (Rust 1.89 and 1.100). CI enforces `opt-level = 2`, `3`, and `"s"` on stable, and `opt-level = 3` on Rust 1.89. Whether a dead copy is left depends on compiler code generation, so this is a tested property of those compiler versions, not a language guarantee.
 
 **Profile-dependent limits & caveats:**
-- **`opt-level = "z"`:** by-value `to_expanded()` and `generate_keypair_encoded()` leave `K` and a full encoded private key on the stack (152–308 16-byte chunks). The caller-buffer variants (`ExpandedSigningKey::to_expanded_into`, `SigningKey::generate_keypair_encoded_into`) eliminate the full copy and `K`, but still leave 8–10 residual 16-byte chunks at `opt-level = "z"`; `from_seed`, `try_generate_from_rng`, and `from_pkcs8_der` leave 2 chunks on ML-DSA-44 and 87.
+- **`opt-level = "z"`:** by-value `to_expanded()` and `generate_keypair_encoded()` leave `K` and a full encoded private key on the stack (152–308 16-byte chunks). The caller-buffer variants (`ExpandedSigningKey::to_expanded_into`, `SigningKey::generate_keypair_encoded_into`) eliminate the full copy and `K`, but still leave 8–11 residual 16-byte chunks at `opt-level = "z"`; `from_seed`, `try_generate_from_rng`, and `from_pkcs8_der` leave 2–3 chunks on all three parameter sets.
 - **Debug builds (`opt-level = 0`):** leave **whole private-key copies** on the stack due to unoptimized compiler temporaries.
 - As with any Rust crate, `zeroize` cannot guarantee clearing of caller-saved CPU/SIMD registers (`zmm`, `ymm`, `v`) or heap memory owned by callers.
 
@@ -257,15 +258,16 @@ FIPS 204 deprecates expanded private keys in favor of 32-byte seeds. (At earlier
 
 ### Audit Status
 
-Three internal source review and dynamic testing rounds (`Claude Mythos 5.2`) have been completed, at `1d5e2b4` (Round 1), `aca8b7e` (Round 2), and `a8c5cb6` (Round 3), followed by remediation of Round 3 findings (`R3-1`–`R3-7`):
+Three internal source review and dynamic testing rounds (`Claude Mythos 5.2`) have been completed, at `1d5e2b4` (Round 1), `aca8b7e` (Round 2), and `a8c5cb6` (Round 3), followed by remediation of Round 3 findings (`R3-1`–`R3-7`) and a pre-publication check at `8c4f1b6`:
 - **No exploitable cryptographic vulnerability** was found in any round. All Round 1 blockers (`P-1`–`P-3`) and Round 2 findings (`N-1`–`N-9`) were confirmed closed in Round 3.
 - **5,012 NIST ACVP and Wycheproof checks** passed (0 failures, 0 skipped, including all 6 malformed `from_expanded` keys rejected) across 7 configurations: AVX-512, forced AVX2, and forced scalar on Windows; x86-64 Linux; NEON, forced scalar, and no-`simd` on aarch64 under QEMU.
 - **480,000 + 6 × 30,000** mutated signature/key/message/context checks and **144,000 + 6 × 36,000** mutated PKCS#8/SPKI DER checks showed zero unauthorized accepts and zero panics, agreeing 100% with `ml-dsa` v0.1.3 and `libcrux-ml-dsa` v0.0.13.
 - **2,403 RNG keygen parity checks** per configuration (6 configs) matched `ml-dsa` v0.1.3 draw-for-draw (same bytes drawn, seed, public key, and RNG state).
 - Guard-page bounds testing on AVX2 and AVX-512 kernels passed with zero faults and bit-for-bit equality against scalar.
 - **0 `div`/`idiv` instructions** in the library (with and without `simd`) and in the fully instantiated `alloc_check` binary (default, forced scalar, and without `simd`).
-- **MSRV Rust 1.89** checked on `x86_64` Linux (`cargo check --all-features`, `--no-default-features`, `--all-targets`, and the release test suite); CI checks `--all-features` and `--no-default-features` on Rust 1.89.
+- **MSRV Rust 1.89** checked on `x86_64` Linux (`cargo check --all-features`, `--no-default-features`, `--all-targets`, and the release test suite); CI checks `--all-features` and `--no-default-features` and runs the dead-stack residue test on Rust 1.89.
 - **Round 3 remediation fixes** replaced the large-frame probe in `tests/zeroize_stack.rs` with a lossless tiny-frame pointer copier + doubled canary so x86-64 Linux passes (`R3-1`), built `SigningKey::clone` in place (`R3-2`), removed the redundant `scrub_stack` helper and exposed `generate_keypair_encoded_into` / `to_expanded_into` (`R3-3`), added `SigningKey::generate` and raised debug stack tests to 1 MiB (`R3-4`), upgraded `tests/zeroize_stack.rs` to full 16-byte density across 21 operations × 3 levels = **63/63 clean** on Windows and x86-64 Linux at `opt-level = 1`, `2`, `3`, and `"s"` (`R3-5`), corrected README wiping/MSRV/benchmark docs (`R3-6`), and silenced forced-scalar dead-code warnings (`R3-7`).
+- **Pre-publication check fixes** corrected a quickstart example that did not compile (README examples now run as doctests), removed a private-key copy that `SigningKey::clone` still left on the stack when built with Rust 1.89–1.91, and extended `tests/zeroize_stack.rs` to scan the stack frame the library returns into, which it previously missed.
 
 **Disclaimer:** These reviews were performed by a single AI reviewer (with two independent second readings of the SIMD and Keccak code in Round 1). They are **not a formal proof and not a substitute for an independent external human cryptographic audit**.
 
@@ -285,7 +287,7 @@ The public API surface, parameter traits, and `src/pkcs8.rs` are adapted from th
   - `vectors_and_mutations.rs`: deterministic cross-engine vectors (external, internal, external-`mu`), structured signature/key/message/context mutations (`z` boundary checks and 12 hint corruption classes), and mutated PKCS#8/SPKI DER tests matching `ml-dsa 0.1.3`.
   - `kat.rs`, `key_cache.rs`, `pkcs8.rs`, `proptests.rs`.
   - `stack.rs`: passes inside a 512 KB thread stack in `--release` and 1 MiB at `opt-level = 0` debug (covering `from_seed`, `generate`, signing, cold/warm verify, `try_from_expanded`, and PKCS#8 decoding).
-  - `zeroize_stack.rs`: full-density 16-byte dead-stack residue scan using a lossless tiny-frame pointer copier, boxed inputs, and doubled positive-control canary across 21 operations × 3 parameter sets (**63/63 clean** on Windows and x86-64 Linux at `opt-level = 1`, `2`, `3`, and `"s"`).
+  - `zeroize_stack.rs`: full-density 16-byte dead-stack residue scan using a lossless tiny-frame pointer copier, heap-held inputs, and two positive controls (including a canary in the caller's own frame) across 21 operations × 3 parameter sets (**63/63 clean** on Windows and x86-64 Linux at `opt-level = 1`, `2`, `3`, and `"s"`).
 - **Assembly Audit**: Release builds of the fully instantiated `alloc_check` example verified to contain **0 `div`/`idiv` instructions** (both with and without `simd`), **0** AVX2 `vpgather` instructions, and **0** ZMM spills or `memcpy` calls in `ntt_avx512`, `inv_ntt_{tomont,std}_avx512`, and `pack_{z18,z20,w1_6}_avx512`.
 - **Zero-Allocation Audit**: `cargo run --release --example alloc_check` verified `allocs=0 reallocs=0` on all 11 operations across ML-DSA-44, 65, and 87.
 - **`aarch64` NEON Status**: Complete (NTT/InvNTT, polynomial kernels, 2-way Keccak-f[1600], differential test) and verified under **`qemu-aarch64` emulation** (full test suite with NEON, scalar, and `--no-default-features`, `alloc_check`, and audit vector/mutation suites). **Not yet executed on physical ARM hardware.**

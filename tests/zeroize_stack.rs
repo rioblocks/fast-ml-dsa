@@ -1,11 +1,12 @@
 //! Full-density dead-stack secret-residue regression tests (N-1, R3-1, R3-2, R3-5).
 //!
 //! Paints a fresh thread's unused stack with a marker pattern, runs each keygen,
-//! import, PKCS#8 decode, signing, cloning, and key-encoding operation, drops
-//! any returned key/encoding in place via `ManuallyDrop::drop` (never moving it
-//! onto the caller's stack), and scans the touched dead stack region via a
-//! tiny-frame pointer copy (avoiding large-frame stack probes that overwrite
-//! dead stack bytes on x86-64 Linux).
+//! import, PKCS#8 decode, signing, cloning, and key-encoding operation in a frame
+//! of its own (so the caller-side frame the library returns into is dead stack too
+//! and gets scanned), drops any returned key/encoding in place via
+//! `ptr::drop_in_place` on the binding the library wrote it to (never moving it),
+//! and scans the touched dead stack region via a tiny-frame pointer copy (avoiding
+//! large-frame stack probes that overwrite dead stack bytes on x86-64 Linux).
 //!
 //! Searches for `xi`, `K`, `rho'`, `rho''`, **every** non-zero wiped 16-byte
 //! chunk of `ExpandedSigningKey` (`s1_hat`, `s2_hat`, `t0_hat`), and **every**
@@ -380,6 +381,68 @@ fn positive_control_canary_detected() {
     );
 }
 
+/// Runs `op` in a frame of its own, a little below the caller, so that the frame the
+/// library returns into is dead stack by the time the scanner runs. The padding keeps
+/// that frame clear of the scanner's own small frame. Operations must therefore keep
+/// secret inputs on the heap (boxed keys, `Arc<Seed>`): anything a closure holds by
+/// value would itself be found in this frame.
+#[cfg(not(debug_assertions))]
+#[inline(never)]
+fn run_in_own_frame(op: impl FnOnce()) {
+    #[inline(never)]
+    fn inner(op: impl FnOnce()) {
+        op();
+    }
+    let mut pad = [0u8; 512];
+    core::hint::black_box(&mut pad);
+    inner(op);
+    core::hint::black_box(&mut pad);
+}
+
+/// Runs the value's `Drop` wipe on the slot the library wrote it to, then forgets it.
+/// (`ManuallyDrop::new(f())` would first move the value, leaving an unwiped copy of the
+/// test's own making in the operation's frame.)
+macro_rules! wipe_in_place {
+    ($v:ident) => {{
+        core::hint::black_box(&$v);
+        // SAFETY: `$v` is dropped exactly once, in place, and only forgotten afterwards.
+        unsafe { ptr::drop_in_place(&mut $v) };
+        #[allow(forgetting_copy_types)]
+        core::mem::forget($v);
+    }};
+}
+
+/// A secret left in the operation's own frame (the library's caller) must be visible too.
+#[cfg(not(debug_assertions))]
+#[test]
+fn positive_control_caller_frame_canary_detected() {
+    let canary = [
+        0x0F, 0x1E, 0x2D, 0x3C, 0x4B, 0x5A, 0x69, 0x78, 0x87, 0x96, 0xA5, 0xB4, 0xC3, 0xD2, 0xE1,
+        0xF0, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE,
+        0xFF, 0x01,
+    ];
+    let mut needles = NeedleSet::new();
+    needles.push_named("canary", canary.to_vec());
+    let boxed = Box::new(canary);
+    let mut failures = Vec::new();
+    assert_no_residue(
+        "positive control (canary in the operation's own frame)",
+        Arc::new(needles),
+        move || {
+            let mut local = [0u8; 64];
+            for (i, dst) in local.iter_mut().enumerate() {
+                unsafe { ptr::write_volatile(dst, boxed[i % 32]) };
+            }
+            core::hint::black_box(&local);
+        },
+        &mut failures,
+    );
+    assert!(
+        !failures.is_empty(),
+        "positive control failed: a canary left in the operation's own frame was not detected"
+    );
+}
+
 #[cfg(not(debug_assertions))]
 fn assert_no_residue(
     op_name: &str,
@@ -390,7 +453,7 @@ fn assert_no_residue(
     let hits = run_on_fresh_thread(move || {
         let mut snapshot = vec![0u8; STACK_PROBE_BYTES];
         let base = paint_stack();
-        op();
+        run_in_own_frame(op);
         let len = copy_dead_stack(base, &mut snapshot);
         scan_region(&snapshot[..len], &needles)
     });
@@ -427,6 +490,8 @@ macro_rules! residue_suite {
                     0x82, 0x09, 0x74, 0x94, 0x45, 0x92,
                 ]);
                 let xi_bytes: [u8; 32] = xi.into();
+                // Closures get the seed through this handle, never by value.
+                let xi_heap = Arc::new(xi);
                 let msg = b"zeroize stack residue test message";
                 let ctx = b"audit-r3";
                 let rnd = B32::from([0x7Cu8; 32]);
@@ -443,47 +508,45 @@ macro_rules! residue_suite {
                 bad_exp_enc.as_mut_slice()[128] = 0xFF;
 
                 // 1. SigningKey::from_seed
+                let xi_h = Arc::clone(&xi_heap);
                 assert_no_residue(
                     concat!($label, "::SigningKey::from_seed"),
                     Arc::clone(&needles),
                     move || {
-                        let mut sk = ManuallyDrop::new(SigningKey::<$params>::from_seed(&xi));
-                        core::hint::black_box(&*sk);
-                        unsafe { ManuallyDrop::drop(&mut sk) };
+                        let mut sk = SigningKey::<$params>::from_seed(&xi_h);
+                        wipe_in_place!(sk);
                     },
                     &mut failures,
                 );
 
                 // 2. ExpandedSigningKey::from_seed
+                let xi_h = Arc::clone(&xi_heap);
                 assert_no_residue(
                     concat!($label, "::ExpandedSigningKey::from_seed"),
                     Arc::clone(&needles),
                     move || {
-                        let mut esk =
-                            ManuallyDrop::new(ExpandedSigningKey::<$params>::from_seed(&xi));
-                        core::hint::black_box(&*esk);
-                        unsafe { ManuallyDrop::drop(&mut esk) };
+                        let mut esk = ExpandedSigningKey::<$params>::from_seed(&xi_h);
+                        wipe_in_place!(esk);
                     },
                     &mut failures,
                 );
 
                 // 3. SigningKey::try_generate_from_rng
                 #[cfg(feature = "rand_core")]
-                assert_no_residue(
-                    concat!($label, "::SigningKey::try_generate_from_rng"),
-                    Arc::clone(&needles),
-                    move || {
-                        use fast_ml_dsa::Generate;
-                        let mut rng = FixedRng::new(xi_bytes);
-                        let mut res = ManuallyDrop::new(
-                            SigningKey::<$params>::try_generate_from_rng(&mut rng),
-                        );
-                        assert!(res.is_ok());
-                        core::hint::black_box(&*res);
-                        unsafe { ManuallyDrop::drop(&mut res) };
-                    },
-                    &mut failures,
-                );
+                {
+                    let mut rng = Box::new(FixedRng::new(xi_bytes));
+                    assert_no_residue(
+                        concat!($label, "::SigningKey::try_generate_from_rng"),
+                        Arc::clone(&needles),
+                        move || {
+                            use fast_ml_dsa::Generate;
+                            let mut res = SigningKey::<$params>::try_generate_from_rng(&mut *rng);
+                            assert!(res.is_ok());
+                            wipe_in_place!(res);
+                        },
+                        &mut failures,
+                    );
+                }
                 #[cfg(not(feature = "rand_core"))]
                 let _ = xi_bytes;
 
@@ -493,11 +556,9 @@ macro_rules! residue_suite {
                     concat!($label, "::try_from_expanded(Ok)"),
                     Arc::clone(&needles),
                     move || {
-                        let mut res =
-                            ManuallyDrop::new(ExpandedSigningKey::<$params>::try_from_expanded(&enc));
+                        let mut res = ExpandedSigningKey::<$params>::try_from_expanded(&enc);
                         assert!(res.is_ok());
-                        core::hint::black_box(&*res);
-                        unsafe { ManuallyDrop::drop(&mut res) };
+                        wipe_in_place!(res);
                     },
                     &mut failures,
                 );
@@ -519,29 +580,27 @@ macro_rules! residue_suite {
                     concat!($label, "::from_expanded"),
                     Arc::clone(&needles),
                     move || {
-                        let mut esk =
-                            ManuallyDrop::new(ExpandedSigningKey::<$params>::from_expanded(&enc));
-                        core::hint::black_box(&*esk);
-                        unsafe { ManuallyDrop::drop(&mut esk) };
+                        let mut esk = ExpandedSigningKey::<$params>::from_expanded(&enc);
+                        wipe_in_place!(esk);
                     },
                     &mut failures,
                 );
 
                 // 7. SigningKey::generate_keypair_encoded
+                let xi_h = Arc::clone(&xi_heap);
                 assert_no_residue(
                     concat!($label, "::generate_keypair_encoded"),
                     Arc::clone(&needles),
                     move || {
-                        let (pk, mut sk_bytes) =
-                            SigningKey::<$params>::generate_keypair_encoded(&xi);
-                        core::hint::black_box(&pk);
-                        core::hint::black_box(&sk_bytes);
-                        sk_bytes.as_mut_slice().zeroize();
+                        let mut pair = SigningKey::<$params>::generate_keypair_encoded(&xi_h);
+                        core::hint::black_box(&pair);
+                        pair.1.as_mut_slice().zeroize();
                     },
                     &mut failures,
                 );
 
                 // 8. SigningKey::generate_keypair_encoded_into
+                let xi_h = Arc::clone(&xi_heap);
                 assert_no_residue(
                     concat!($label, "::generate_keypair_encoded_into"),
                     Arc::clone(&needles),
@@ -549,7 +608,7 @@ macro_rules! residue_suite {
                         let mut pk = Box::new(EncodedVerifyingKey::<$params>::default());
                         let mut sk_bytes = Box::new(ExpandedSigningKeyBytes::<$params>::default());
                         SigningKey::<$params>::generate_keypair_encoded_into(
-                            &xi,
+                            &xi_h,
                             &mut pk,
                             &mut sk_bytes,
                         );
@@ -561,12 +620,13 @@ macro_rules! residue_suite {
                 );
 
                 // 9. SigningKey::sign_from_seed
+                let xi_h = Arc::clone(&xi_heap);
                 assert_no_residue(
                     concat!($label, "::sign_from_seed"),
                     Arc::clone(&needles),
                     move || {
                         let sig =
-                            SigningKey::<$params>::sign_from_seed(&xi, msg, ctx, &rnd).unwrap();
+                            SigningKey::<$params>::sign_from_seed(&xi_h, msg, ctx, &rnd).unwrap();
                         core::hint::black_box(&sig);
                     },
                     &mut failures,
@@ -659,9 +719,8 @@ macro_rules! residue_suite {
                     concat!($label, "::SigningKey::clone"),
                     Arc::clone(&needles),
                     move || {
-                        let mut cloned = ManuallyDrop::new((*sk_box).clone());
-                        core::hint::black_box(&*cloned);
-                        unsafe { ManuallyDrop::drop(&mut cloned) };
+                        let mut cloned = (*sk_box).clone();
+                        wipe_in_place!(cloned);
                     },
                     &mut failures,
                 );
@@ -672,9 +731,8 @@ macro_rules! residue_suite {
                     concat!($label, "::ExpandedSigningKey::clone"),
                     Arc::clone(&needles),
                     move || {
-                        let mut cloned = ManuallyDrop::new((*esk_box).clone());
-                        core::hint::black_box(&*cloned);
-                        unsafe { ManuallyDrop::drop(&mut cloned) };
+                        let mut cloned = (*esk_box).clone();
+                        wipe_in_place!(cloned);
                     },
                     &mut failures,
                 );
@@ -691,11 +749,9 @@ macro_rules! residue_suite {
                         concat!($label, "::SigningKey::from_pkcs8_der"),
                         Arc::clone(&needles),
                         move || {
-                            let mut res =
-                                ManuallyDrop::new(SigningKey::<$params>::from_pkcs8_der(&db));
+                            let mut res = SigningKey::<$params>::from_pkcs8_der(&db);
                             assert!(res.is_ok());
-                            core::hint::black_box(&*res);
-                            unsafe { ManuallyDrop::drop(&mut res) };
+                            wipe_in_place!(res);
                         },
                         &mut failures,
                     );
@@ -705,12 +761,9 @@ macro_rules! residue_suite {
                         concat!($label, "::ExpandedSigningKey::from_pkcs8_der"),
                         Arc::clone(&needles),
                         move || {
-                            let mut res = ManuallyDrop::new(
-                                ExpandedSigningKey::<$params>::from_pkcs8_der(&db),
-                            );
+                            let mut res = ExpandedSigningKey::<$params>::from_pkcs8_der(&db);
                             assert!(res.is_ok());
-                            core::hint::black_box(&*res);
-                            unsafe { ManuallyDrop::drop(&mut res) };
+                            wipe_in_place!(res);
                         },
                         &mut failures,
                     );

@@ -139,22 +139,18 @@ pub struct SigningKey<P: MlDsaParams> {
 }
 
 impl<P: MlDsaParams> Clone for SigningKey<P> {
+    // Never inlined, and written as a single struct literal whose expanded key
+    // comes from another never-inlined call: the same shape as `from_seed`.
+    // Building the copy in a named local and returning it relies on the
+    // compiler eliding the final move. Rust 1.89 to 1.91 do not elide it, and
+    // an unwiped copy of the whole key stays behind on the stack.
+    #[inline(never)]
     fn clone(&self) -> Self {
-        let mut out = Self {
-            seed: Seed::default(),
-            expanded_key: ExpandedSigningKey::zeroed(),
-            t1_packed: P::zero_t1_packed(),
-        };
-        out.seed = self.seed;
-        out.expanded_key.rho = self.expanded_key.rho;
-        out.expanded_key.k = self.expanded_key.k;
-        out.expanded_key.tr = self.expanded_key.tr;
-        out.expanded_key.s1_hat = self.expanded_key.s1_hat;
-        out.expanded_key.s2_hat = self.expanded_key.s2_hat;
-        out.expanded_key.t0_hat = self.expanded_key.t0_hat;
-        out.expanded_key.a_hat = self.expanded_key.a_hat;
-        out.t1_packed = self.t1_packed;
-        out
+        Self {
+            seed: self.seed,
+            expanded_key: self.expanded_key.clone(),
+            t1_packed: self.t1_packed,
+        }
     }
 }
 
@@ -394,6 +390,8 @@ pub struct ExpandedSigningKey<P: MlDsaParams> {
 }
 
 impl<P: MlDsaParams> Clone for ExpandedSigningKey<P> {
+    // Never inlined: see `SigningKey::clone`.
+    #[inline(never)]
     fn clone(&self) -> Self {
         Self {
             rho: self.rho,
