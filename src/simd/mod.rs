@@ -9,7 +9,7 @@ pub(crate) mod scalar;
 pub(crate) mod avx2;
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
 pub(crate) mod avx512;
-#[cfg(all(feature = "simd", target_arch = "aarch64"))]
+#[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
 pub(crate) mod neon;
 
 use crate::poly::Poly;
@@ -30,6 +30,12 @@ pub(crate) fn ntt(p: &mut Poly) {
             return unsafe { avx2::ntt_avx2(p) };
         }
     }
+    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: NEON is baseline on all AArch64 CPUs.
+        return unsafe { neon::ntt_neon(p) };
+    }
+    #[allow(unreachable_code)]
     scalar::ntt(p);
 }
 
@@ -44,6 +50,12 @@ pub(crate) fn inv_ntt_tomont(p: &mut Poly) {
             return unsafe { avx2::inv_ntt_tomont_avx2(p) };
         }
     }
+    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: NEON is baseline on all AArch64 CPUs.
+        return unsafe { neon::inv_ntt_tomont_neon(p) };
+    }
+    #[allow(unreachable_code)]
     scalar::inv_ntt_tomont(p);
 }
 
@@ -58,6 +70,12 @@ pub(crate) fn inv_ntt_std(p: &mut Poly) {
             return unsafe { avx2::inv_ntt_std_avx2(p) };
         }
     }
+    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: NEON is baseline on all AArch64 CPUs.
+        return unsafe { neon::inv_ntt_std_neon(p) };
+    }
+    #[allow(unreachable_code)]
     scalar::inv_ntt_std(p);
 }
 
@@ -72,6 +90,12 @@ pub(crate) fn pointwise_mul(a: &Poly, b: &Poly, out: &mut Poly) {
             return unsafe { avx2::pointwise_mul_avx2(a, b, out) };
         }
     }
+    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: NEON is baseline on all AArch64 CPUs.
+        return unsafe { neon::pointwise_mul_neon(a, b, out) };
+    }
+    #[allow(unreachable_code)]
     scalar::pointwise_mul(a, b, out);
 }
 
@@ -86,8 +110,9 @@ pub(crate) fn pointwise_mul_acc(row: &[Poly], vec: &[Poly], out: &mut Poly) {
             return unsafe { avx2::pointwise_mul_acc_avx2(row, vec, out) };
         }
     }
-    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
     {
+        // SAFETY: NEON is baseline on all AArch64 CPUs.
         return unsafe { neon::pointwise_mul_acc_neon(row, vec, out) };
     }
     #[allow(unreachable_code)]
@@ -111,6 +136,12 @@ pub(crate) fn pointwise_mul_acc_sub(
             return unsafe { avx2::pointwise_mul_acc_sub_avx2(row, vec, c, t1_2d, out) };
         }
     }
+    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: NEON is baseline on all AArch64 CPUs.
+        return unsafe { neon::pointwise_mul_acc_sub_neon(row, vec, c, t1_2d, out) };
+    }
+    #[allow(unreachable_code)]
     scalar::pointwise_mul_acc_sub(row, vec, c, t1_2d, out);
 }
 
@@ -125,8 +156,9 @@ pub(crate) fn poly_add(a: &Poly, b: &Poly, out: &mut Poly) {
             return unsafe { avx2::poly_add_avx2(a, b, out) };
         }
     }
-    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
     {
+        // SAFETY: NEON is baseline on all AArch64 CPUs.
         return unsafe { neon::poly_add_neon(a, b, out) };
     }
     #[allow(unreachable_code)]
@@ -144,8 +176,9 @@ pub(crate) fn poly_sub(a: &Poly, b: &Poly, out: &mut Poly) {
             return unsafe { avx2::poly_sub_avx2(a, b, out) };
         }
     }
-    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
     {
+        // SAFETY: NEON is baseline on all AArch64 CPUs.
         return unsafe { neon::poly_sub_neon(a, b, out) };
     }
     #[allow(unreachable_code)]
@@ -163,8 +196,9 @@ pub(crate) fn reduce32_poly(p: &mut Poly) {
             return unsafe { avx2::reduce32_poly_avx2(p) };
         }
     }
-    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
     {
+        // SAFETY: NEON is baseline on all AArch64 CPUs.
         return unsafe { neon::reduce32_poly_neon(p) };
     }
     #[allow(unreachable_code)]
@@ -182,8 +216,9 @@ pub(crate) fn caddq_poly(p: &mut Poly) {
             return unsafe { avx2::caddq_poly_avx2(p) };
         }
     }
-    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
     {
+        // SAFETY: NEON is baseline on all AArch64 CPUs.
         return unsafe { neon::caddq_poly_neon(p) };
     }
     #[allow(unreachable_code)]
@@ -201,6 +236,12 @@ pub(crate) fn power2round(a: &Poly, a1: &mut Poly, a0: &mut Poly) {
             return unsafe { avx2::power2round_avx2(a, a1, a0) };
         }
     }
+    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: NEON is baseline on all AArch64 CPUs.
+        return unsafe { neon::power2round_neon(a, a1, a0) };
+    }
+    #[allow(unreachable_code)]
     scalar::power2round(a, a1, a0);
 }
 
@@ -215,8 +256,9 @@ pub(crate) fn decompose_32(a: &Poly, a1: &mut Poly, a0: &mut Poly) {
             return unsafe { avx2::decompose_32_avx2(a, a1, a0) };
         }
     }
-    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
     {
+        // SAFETY: NEON is baseline on all AArch64 CPUs.
         return unsafe { neon::decompose_32_neon(a, a1, a0) };
     }
     #[allow(unreachable_code)]
@@ -234,8 +276,9 @@ pub(crate) fn decompose_88(a: &Poly, a1: &mut Poly, a0: &mut Poly) {
             return unsafe { avx2::decompose_88_avx2(a, a1, a0) };
         }
     }
-    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
     {
+        // SAFETY: NEON is baseline on all AArch64 CPUs.
         return unsafe { neon::decompose_88_neon(a, a1, a0) };
     }
     #[allow(unreachable_code)]
@@ -253,6 +296,12 @@ pub(crate) fn make_hint_32(a0: &Poly, a1: &Poly, out_indices: &mut [u8], written
             return unsafe { avx2::make_hint_32_avx2(a0, a1, out_indices, written) };
         }
     }
+    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: NEON is baseline on all AArch64 CPUs.
+        return unsafe { neon::make_hint_32_neon(a0, a1, out_indices, written) };
+    }
+    #[allow(unreachable_code)]
     scalar::make_hint_32(a0, a1, out_indices, written)
 }
 
@@ -267,6 +316,12 @@ pub(crate) fn make_hint_88(a0: &Poly, a1: &Poly, out_indices: &mut [u8], written
             return unsafe { avx2::make_hint_88_avx2(a0, a1, out_indices, written) };
         }
     }
+    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: NEON is baseline on all AArch64 CPUs.
+        return unsafe { neon::make_hint_88_neon(a0, a1, out_indices, written) };
+    }
+    #[allow(unreachable_code)]
     scalar::make_hint_88(a0, a1, out_indices, written)
 }
 
@@ -281,6 +336,12 @@ pub(crate) fn use_hint_32(a: &Poly, hint_indices: &[u8], out: &mut Poly) {
             return unsafe { avx2::use_hint_32_avx2(a, hint_indices, out) };
         }
     }
+    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: NEON is baseline on all AArch64 CPUs.
+        return unsafe { neon::use_hint_32_neon(a, hint_indices, out) };
+    }
+    #[allow(unreachable_code)]
     scalar::use_hint_32(a, hint_indices, out);
 }
 
@@ -295,6 +356,12 @@ pub(crate) fn use_hint_88(a: &Poly, hint_indices: &[u8], out: &mut Poly) {
             return unsafe { avx2::use_hint_88_avx2(a, hint_indices, out) };
         }
     }
+    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: NEON is baseline on all AArch64 CPUs.
+        return unsafe { neon::use_hint_88_neon(a, hint_indices, out) };
+    }
+    #[allow(unreachable_code)]
     scalar::use_hint_88(a, hint_indices, out);
 }
 
@@ -309,8 +376,9 @@ pub(crate) fn chknorm(p: &Poly, bound: i32) -> bool {
             return unsafe { avx2::chknorm_avx2(p, bound) };
         }
     }
-    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
     {
+        // SAFETY: NEON is baseline on all AArch64 CPUs.
         return unsafe { neon::chknorm_neon(p, bound) };
     }
     #[allow(unreachable_code)]
@@ -365,6 +433,12 @@ pub(crate) fn unpack_z18(bytes: &[u8], out: &mut Poly) {
             return unsafe { avx2::unpack_z18_avx2(bytes, out) };
         }
     }
+    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: NEON is baseline on all AArch64 CPUs.
+        return unsafe { neon::unpack_z18_neon(bytes, out) };
+    }
+    #[allow(unreachable_code)]
     crate::packing::unpack_z18_scalar(bytes, out);
 }
 
@@ -384,6 +458,12 @@ pub(crate) fn unpack_z20(bytes: &[u8], out: &mut Poly) {
             return unsafe { avx2::unpack_z20_avx2(bytes, out) };
         }
     }
+    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: NEON is baseline on all AArch64 CPUs.
+        return unsafe { neon::unpack_z20_neon(bytes, out) };
+    }
+    #[allow(unreachable_code)]
     crate::packing::unpack_z20_scalar(bytes, out);
 }
 
@@ -398,6 +478,12 @@ pub(crate) fn pack_w1_4(p: &Poly, out: &mut [u8]) {
             return unsafe { avx2::pack_w1_4_avx2(p, out) };
         }
     }
+    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: NEON is baseline on all AArch64 CPUs.
+        return unsafe { neon::pack_w1_4_neon(p, out) };
+    }
+    #[allow(unreachable_code)]
     crate::packing::pack_w1_4_scalar(p, out);
 }
 
@@ -417,5 +503,11 @@ pub(crate) fn unpack_t1_shiftl13(bytes: &[u8], out: &mut Poly) {
             return unsafe { avx2::unpack_t1_shiftl13_avx2(bytes, out) };
         }
     }
+    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: NEON is baseline on all AArch64 CPUs.
+        return unsafe { neon::unpack_t1_shiftl13_neon(bytes, out) };
+    }
+    #[allow(unreachable_code)]
     crate::packing::unpack_t1_shiftl13_scalar(bytes, out);
 }

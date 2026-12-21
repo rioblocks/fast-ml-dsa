@@ -794,6 +794,290 @@ mod unit_tests {
         assert_eq!(e4a, e4s, "rej_eta4_avx512 count mismatch");
         assert_eq!(ru_a, ru_s, "rej_eta4_avx512 mismatch");
     }
+
+    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+    #[test]
+    fn neon_matches_scalar_bit_for_bit() {
+        let mut p = Poly::ZERO;
+        let mut b = Poly::ZERO;
+        for i in 0..256 {
+            p.0[i] = ((i as i64 * 123_457 + 19) % Q as i64) as i32;
+            b.0[i] = ((i as i64 * 654_321 + 7) % Q as i64) as i32;
+        }
+
+        // Forward NTT + InvNTT (both tomont and std)
+        let mut s_ntt = p;
+        let mut n_ntt = p;
+        simd::scalar::ntt(&mut s_ntt);
+        // SAFETY: NEON is baseline on all AArch64 CPUs.
+        unsafe { simd::neon::ntt_neon(&mut n_ntt) };
+        assert_eq!(n_ntt, s_ntt, "ntt_neon mismatch");
+
+        let mut s_it = s_ntt;
+        let mut n_it = n_ntt;
+        simd::scalar::inv_ntt_tomont(&mut s_it);
+        // SAFETY: NEON is baseline on all AArch64 CPUs.
+        unsafe { simd::neon::inv_ntt_tomont_neon(&mut n_it) };
+        assert_eq!(n_it, s_it, "inv_ntt_tomont_neon mismatch");
+
+        let mut s_is = s_ntt;
+        let mut n_is = n_ntt;
+        simd::scalar::inv_ntt_std(&mut s_is);
+        // SAFETY: NEON is baseline on all AArch64 CPUs.
+        unsafe { simd::neon::inv_ntt_std_neon(&mut n_is) };
+        assert_eq!(n_is, s_is, "inv_ntt_std_neon mismatch");
+
+        // All 256 basis vectors + adversarial max-magnitude inputs
+        for k in 0..256 {
+            let mut e1 = Poly::ZERO;
+            e1.0[k] = 1;
+            let mut e2 = e1;
+            simd::scalar::ntt(&mut e1);
+            // SAFETY: NEON is baseline on all AArch64 CPUs.
+            unsafe { simd::neon::ntt_neon(&mut e2) };
+            assert_eq!(e1, e2, "basis {k} ntt_neon mismatch");
+        }
+        for val in [Q - 1, -(Q - 1), Q / 2, -(Q / 2)] {
+            let mut s_adv = Poly([val; 256]);
+            let mut n_adv = s_adv;
+            simd::scalar::ntt(&mut s_adv);
+            // SAFETY: NEON is baseline on all AArch64 CPUs.
+            unsafe { simd::neon::ntt_neon(&mut n_adv) };
+            assert_eq!(n_adv, s_adv, "adv ntt_neon mismatch for {val}");
+
+            let mut s_i = s_adv;
+            let mut n_i = n_adv;
+            simd::scalar::inv_ntt_std(&mut s_i);
+            // SAFETY: NEON is baseline on all AArch64 CPUs.
+            unsafe { simd::neon::inv_ntt_std_neon(&mut n_i) };
+            assert_eq!(n_i, s_i, "adv inv_ntt_std_neon mismatch for {val}");
+        }
+
+        // Pointwise mul / acc / acc_sub / add / sub / reduce32 / caddq
+        let mut b_ntt = b;
+        simd::scalar::ntt(&mut b_ntt);
+        let mut sp = Poly::ZERO;
+        let mut np = Poly::ZERO;
+        simd::scalar::pointwise_mul(&s_ntt, &b_ntt, &mut sp);
+        // SAFETY: NEON is baseline on all AArch64 CPUs.
+        unsafe { simd::neon::pointwise_mul_neon(&s_ntt, &b_ntt, &mut np) };
+        assert_eq!(np, sp, "pointwise_mul_neon mismatch");
+
+        let row = [s_ntt, b_ntt, s_ntt, b_ntt, s_ntt, b_ntt, s_ntt];
+        let vec = [b_ntt, s_ntt, b_ntt, s_ntt, b_ntt, s_ntt, b_ntt];
+        simd::scalar::pointwise_mul_acc(&row, &vec, &mut sp);
+        // SAFETY: NEON is baseline on all AArch64 CPUs.
+        unsafe { simd::neon::pointwise_mul_acc_neon(&row, &vec, &mut np) };
+        assert_eq!(np, sp, "pointwise_mul_acc_neon mismatch");
+
+        simd::scalar::pointwise_mul_acc_sub(&row, &vec, &s_ntt, &b_ntt, &mut sp);
+        // SAFETY: NEON is baseline on all AArch64 CPUs.
+        unsafe { simd::neon::pointwise_mul_acc_sub_neon(&row, &vec, &s_ntt, &b_ntt, &mut np) };
+        assert_eq!(np, sp, "pointwise_mul_acc_sub_neon mismatch");
+
+        simd::scalar::poly_add(&s_ntt, &b_ntt, &mut sp);
+        // SAFETY: NEON is baseline on all AArch64 CPUs.
+        unsafe { simd::neon::poly_add_neon(&s_ntt, &b_ntt, &mut np) };
+        assert_eq!(np, sp, "poly_add_neon mismatch");
+
+        simd::scalar::poly_sub(&s_ntt, &b_ntt, &mut sp);
+        // SAFETY: NEON is baseline on all AArch64 CPUs.
+        unsafe { simd::neon::poly_sub_neon(&s_ntt, &b_ntt, &mut np) };
+        assert_eq!(np, sp, "poly_sub_neon mismatch");
+
+        let mut sr_p = sp;
+        let mut nr_p = np;
+        simd::scalar::reduce32_poly(&mut sr_p);
+        // SAFETY: NEON is baseline on all AArch64 CPUs.
+        unsafe { simd::neon::reduce32_poly_neon(&mut nr_p) };
+        assert_eq!(nr_p, sr_p, "reduce32_poly_neon mismatch");
+
+        simd::scalar::caddq_poly(&mut sr_p);
+        // SAFETY: NEON is baseline on all AArch64 CPUs.
+        unsafe { simd::neon::caddq_poly_neon(&mut nr_p) };
+        assert_eq!(nr_p, sr_p, "caddq_poly_neon mismatch");
+
+        // Exhaustive 0..Q power2round, decompose_32, decompose_88, and sampled use_hint_32/88
+        let mut chunk = Poly::ZERO;
+        let (mut s1, mut s0, mut n1, mut n0) = (Poly::ZERO, Poly::ZERO, Poly::ZERO, Poly::ZERO);
+        let (mut sh, mut nh) = (Poly::ZERO, Poly::ZERO);
+        let hints = [0u8, 1, 5, 17, 63, 128, 254, 255];
+        for base in (0..Q).step_by(256) {
+            for i in 0..256 {
+                chunk.0[i] = (base + i as i32).min(Q - 1);
+            }
+            simd::scalar::power2round(&chunk, &mut s1, &mut s0);
+            // SAFETY: NEON is baseline on all AArch64 CPUs.
+            unsafe { simd::neon::power2round_neon(&chunk, &mut n1, &mut n0) };
+            assert_eq!(n1, s1, "power2round_neon a1 mismatch at {base}");
+            assert_eq!(n0, s0, "power2round_neon a0 mismatch at {base}");
+
+            simd::scalar::decompose_32(&chunk, &mut s1, &mut s0);
+            // SAFETY: NEON is baseline on all AArch64 CPUs.
+            unsafe { simd::neon::decompose_32_neon(&chunk, &mut n1, &mut n0) };
+            assert_eq!(n1, s1, "decompose_32_neon a1 mismatch at {base}");
+            assert_eq!(n0, s0, "decompose_32_neon a0 mismatch at {base}");
+
+            simd::scalar::decompose_88(&chunk, &mut s1, &mut s0);
+            // SAFETY: NEON is baseline on all AArch64 CPUs.
+            unsafe { simd::neon::decompose_88_neon(&chunk, &mut n1, &mut n0) };
+            assert_eq!(n1, s1, "decompose_88_neon a1 mismatch at {base}");
+            assert_eq!(n0, s0, "decompose_88_neon a0 mismatch at {base}");
+
+            if base % (256 * 256) == 0 {
+                simd::scalar::use_hint_32(&chunk, &hints, &mut sh);
+                // SAFETY: NEON is baseline on all AArch64 CPUs.
+                unsafe { simd::neon::use_hint_32_neon(&chunk, &hints, &mut nh) };
+                assert_eq!(nh, sh, "use_hint_32_neon mismatch at {base}");
+                simd::scalar::use_hint_88(&chunk, &hints, &mut sh);
+                // SAFETY: NEON is baseline on all AArch64 CPUs.
+                unsafe { simd::neon::use_hint_88_neon(&chunk, &hints, &mut nh) };
+                assert_eq!(nh, sh, "use_hint_88_neon mismatch at {base}");
+            }
+        }
+
+        // make_hint_32 / make_hint_88 (including non-zero written offset and overflow cap)
+        let mut h_s = [0u8; 80];
+        let mut h_n = [0u8; 80];
+        let mut a0_h = Poly::ZERO;
+        let mut a1_h = Poly::ZERO;
+        for i in 0..256 {
+            a0_h.0[i] = match i % 5 {
+                0 => GAMMA2_32 + 1,
+                1 => -GAMMA2_32,
+                2 => -GAMMA2_32 - 1,
+                3 => GAMMA2_32,
+                _ => 0,
+            };
+            a1_h.0[i] = (i % 16) as i32;
+        }
+        let cs = simd::scalar::make_hint_32(&a0_h, &a1_h, &mut h_s, 0);
+        // SAFETY: NEON is baseline on all AArch64 CPUs.
+        let cn = unsafe { simd::neon::make_hint_32_neon(&a0_h, &a1_h, &mut h_n, 0) };
+        assert_eq!(cn, cs, "make_hint_32_neon count mismatch");
+        assert_eq!(h_n, h_s, "make_hint_32_neon indices mismatch");
+
+        let mut h_s88 = [0u8; 80];
+        let mut h_n88 = [0u8; 80];
+        for i in 0..256 {
+            a0_h.0[i] = match i % 5 {
+                0 => GAMMA2_88 + 1,
+                1 => -GAMMA2_88,
+                2 => -GAMMA2_88 - 1,
+                3 => GAMMA2_88,
+                _ => 0,
+            };
+            a1_h.0[i] = (i % 44) as i32;
+        }
+        let cs = simd::scalar::make_hint_88(&a0_h, &a1_h, &mut h_s88, 10);
+        // SAFETY: NEON is baseline on all AArch64 CPUs.
+        let cn = unsafe { simd::neon::make_hint_88_neon(&a0_h, &a1_h, &mut h_n88, 10) };
+        assert_eq!(cn, cs, "make_hint_88_neon count mismatch");
+        assert_eq!(h_n88, h_s88, "make_hint_88_neon indices mismatch");
+
+        // pack_w1_4, unpack_z18, unpack_z20, unpack_t1_shiftl13
+        let mut a1_4 = Poly::ZERO;
+        for i in 0..256 {
+            a1_4.0[i] = (i % 16) as i32;
+        }
+        let mut w_s = [0u8; 128];
+        let mut w_n = [0u8; 128];
+        packing::pack_w1_4_scalar(&a1_4, &mut w_s);
+        // SAFETY: NEON is baseline on all AArch64 CPUs; w_n.len() == 128.
+        unsafe { simd::neon::pack_w1_4_neon(&a1_4, &mut w_n) };
+        assert_eq!(w_n, w_s, "pack_w1_4_neon mismatch");
+
+        let mut z18 = [0u8; 576];
+        let mut z20 = [0u8; 640];
+        let mut t1b = [0u8; 320];
+        for i in 0..576 {
+            z18[i] = (i * 31) as u8;
+        }
+        for i in 0..640 {
+            z20[i] = (i * 43) as u8;
+        }
+        for i in 0..320 {
+            t1b[i] = (i * 59) as u8;
+        }
+        packing::unpack_z18_scalar(&z18, &mut s0);
+        // SAFETY: NEON is baseline on all AArch64 CPUs; z18.len() == 576.
+        unsafe { simd::neon::unpack_z18_neon(&z18, &mut n0) };
+        assert_eq!(n0, s0, "unpack_z18_neon mismatch");
+
+        packing::unpack_z20_scalar(&z20, &mut s0);
+        // SAFETY: NEON is baseline on all AArch64 CPUs; z20.len() == 640.
+        unsafe { simd::neon::unpack_z20_neon(&z20, &mut n0) };
+        assert_eq!(n0, s0, "unpack_z20_neon mismatch");
+
+        packing::unpack_t1_shiftl13_scalar(&t1b, &mut s0);
+        // SAFETY: NEON is baseline on all AArch64 CPUs; t1b.len() == 320.
+        unsafe { simd::neon::unpack_t1_shiftl13_neon(&t1b, &mut n0) };
+        assert_eq!(n0, s0, "unpack_t1_shiftl13_neon mismatch");
+
+        // chknorm
+        // SAFETY: NEON is baseline on all AArch64 CPUs.
+        assert_eq!(
+            unsafe { simd::neon::chknorm_neon(&p, Q / 2) },
+            simd::scalar::chknorm(&p, Q / 2)
+        );
+        // SAFETY: NEON is baseline on all AArch64 CPUs.
+        assert_eq!(
+            unsafe { simd::neon::chknorm_neon(&a1_4, 16) },
+            simd::scalar::chknorm(&a1_4, 16)
+        );
+        // SAFETY: NEON is baseline on all AArch64 CPUs.
+        assert_eq!(
+            unsafe { simd::neon::chknorm_neon(&a1_4, 15) },
+            simd::scalar::chknorm(&a1_4, 15)
+        );
+
+        // Keccak x2 vs x1 (both active=2 and active=1, including unaligned destination offset)
+        let rho = [0x42u8; 32];
+        let sr = [(0, 0), (6, 7)];
+        let mut outs_n = [[0u8; 5 * keccak::SHAKE128_RATE]; 2];
+        // SAFETY: NEON is baseline on all AArch64 CPUs; outs_n.len() == 2.
+        unsafe { keccak::neon::shake128_34_x2_5blk(&rho, &sr, &mut outs_n, 2) };
+        for l in 0..2 {
+            let mut outs_s = [0u8; 5 * keccak::SHAKE128_RATE];
+            let _ =
+                keccak::scalar::shake128_34_squeeze_blocks::<5>(&rho, sr[l].0, sr[l].1, &mut outs_s);
+            assert_eq!(outs_n[l], outs_s, "shake128_x2 lane {l} mismatch");
+        }
+        let mut out_1 = [[0u8; 5 * keccak::SHAKE128_RATE]; 1];
+        // SAFETY: NEON is baseline on all AArch64 CPUs; out_1.len() == 1 == active.
+        unsafe { keccak::neon::shake128_34_x2_5blk(&rho, &sr, &mut out_1, 1) };
+        assert_eq!(out_1[0], outs_n[0], "shake128_x2 active=1 mismatch");
+
+        let rhop = [0x99u8; 64];
+        let nonces = [0u16, 1024];
+        let mut outs256_n = [[0u8; 5 * keccak::SHAKE256_RATE]; 2];
+        // SAFETY: NEON is baseline on all AArch64 CPUs; outs256_n.len() == 2.
+        unsafe {
+            keccak::neon::shake256_66_x2_blocks::<5, { 5 * keccak::SHAKE256_RATE }>(
+                &rhop,
+                &nonces,
+                &mut outs256_n,
+                2,
+            );
+        }
+        for l in 0..2 {
+            let mut outs_s = [0u8; 5 * keccak::SHAKE256_RATE];
+            let _ =
+                keccak::scalar::shake256_66_squeeze_blocks::<5>(&rhop, nonces[l], &mut outs_s);
+            assert_eq!(outs256_n[l], outs_s, "shake256_x2 lane {l} mismatch");
+        }
+        let mut out256_1 = [[0u8; 5 * keccak::SHAKE256_RATE]; 1];
+        // SAFETY: NEON is baseline on all AArch64 CPUs; out256_1.len() == 1 == active.
+        unsafe {
+            keccak::neon::shake256_66_x2_blocks::<5, { 5 * keccak::SHAKE256_RATE }>(
+                &rhop,
+                &nonces,
+                &mut out256_1,
+                1,
+            );
+        }
+        assert_eq!(out256_1[0], outs256_n[0], "shake256_x2 active=1 mismatch");
+    }
 }
 
 #[cfg(kani)]
