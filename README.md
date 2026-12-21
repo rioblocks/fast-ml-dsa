@@ -66,7 +66,7 @@ assert!(VerifyingKey::<MlDsa65>::verify_encoded(
 | `zeroize` | Yes\* | Zeroizes secret key material, Keccak sponge states, and temporary sampling/signing buffers on drop/exit (including panic-safe `Zeroizing` drop guards). |
 | `rand_core` | No (via `getrandom`) | Enables `Generate` and randomized signing with caller-supplied RNGs. |
 
-\* `zeroize` is off at audited commit `1d5e2b4` and **enabled by default** in the upcoming hardening merge (see [Security](#security)).
+\* `zeroize` is **enabled by default** (it was opt-in at earlier audited commit `1d5e2b4`; see [Security](#security)).
 
 - **MSRV**: Rust **1.89** (required for stabilized AVX-512 intrinsics such as `_mm512_ternarylogic_epi64` and `_mm512_rol_epi64` under `simd`).
 
@@ -193,7 +193,7 @@ No statistical timing test (`dudect`, `ctgrind`, or similar) has been run agains
 
 ### Secret Wiping (`zeroize`)
 
-At audited revision `1d5e2b4`, `zeroize` is opt-in. In the upcoming hardening merge, `zeroize` is **enabled by default**, wiping key structs, Keccak sponge states, and temporary signing/sampling/PKCS#8 buffers using `zeroize::Zeroizing` and stack `Drop` guards so buffers are cleared even on panic unwind.
+`zeroize` is **enabled by default** (it was opt-in at earlier audited revision `1d5e2b4`), wiping key structs, Keccak sponge states, and temporary signing/sampling/PKCS#8 buffers using `zeroize::Zeroizing` and stack `Drop` guards so buffers are cleared even on panic unwind.
 
 **Caveat:** As with any Rust crate, `zeroize` cannot guarantee clearing of caller-saved CPU/SIMD registers (`zmm`, `ymm`, `v`) or compiler-spilled stack copies without target-specific assembly barriers.
 
@@ -219,7 +219,7 @@ Keys, expanded matrices, and signing/verification scratch buffers live entirely 
 
 ### Expanded Signing Key Validation
 
-FIPS 204 deprecates expanded private keys in favor of 32-byte seeds. At revision `1d5e2b4`, `ExpandedSigningKey::from_expanded` decoded `s1` and `s2` without checking the `[-η, η]` coefficient range (unlike upstream `ml-dsa` v0.1.3, which panics). In the upcoming hardening merge:
+FIPS 204 deprecates expanded private keys in favor of 32-byte seeds. (At earlier audited revision `1d5e2b4`, `ExpandedSigningKey::from_expanded` skipped `[-η, η]` range checking.) Current behavior:
 - `ExpandedSigningKey::try_from_expanded` validates every `s1` and `s2` coefficient without early exit and returns `Err` on out-of-range inputs.
 - Deprecated `ExpandedSigningKey::from_expanded` calls `try_from_expanded` and panics on invalid input, matching `ml-dsa` v0.1.3.
 
