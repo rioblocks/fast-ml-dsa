@@ -67,7 +67,8 @@ jobs:
         run: |
           cargo clean -p fast-ml-dsa --release
           cargo rustc --lib --release -- --emit=asm
-          asm_file="$(ls -t target/release/deps/fast_ml_dsa-*.s | head -n 1)"
+          asm_file="$(find target/release -name 'fast_ml_dsa-*.s' -printf '%T@ %p\n' | sort -nr | head -n 1 | cut -d' ' -f2-)"
+          [ -n "$asm_file" ] || { echo "ERROR: no fast_ml_dsa-*.s found under target/release"; exit 1; }
           echo "Auditing $asm_file"
           awk '/^[[:space:]]+(div|idiv)(b|w|l|q)?[[:space:]]/ { print; found=1 } END { if (found) exit 1; print "OK: 0 div/idiv instructions" }' "$asm_file"
 
@@ -76,7 +77,8 @@ jobs:
         run: |
           cargo clean -p fast-ml-dsa --release
           cargo rustc --lib --release --no-default-features -- --emit=asm
-          asm_file="$(ls -t target/release/deps/fast_ml_dsa-*.s | head -n 1)"
+          asm_file="$(find target/release -name 'fast_ml_dsa-*.s' -printf '%T@ %p\n' | sort -nr | head -n 1 | cut -d' ' -f2-)"
+          [ -n "$asm_file" ] || { echo "ERROR: no fast_ml_dsa-*.s found under target/release"; exit 1; }
           echo "Auditing $asm_file"
           awk '/^[[:space:]]+(div|idiv)(b|w|l|q)?[[:space:]]/ { print; found=1 } END { if (found) exit 1; print "OK: 0 div/idiv instructions" }' "$asm_file"
 
