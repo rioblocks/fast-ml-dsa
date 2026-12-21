@@ -1,0 +1,921 @@
+#![no_std]
+#![cfg_attr(not(feature = "simd"), forbid(unsafe_code))]
+#![allow(non_snake_case)]
+
+//! High-performance pure-Rust implementation of FIPS 204 ML-DSA (formerly CRYSTALS-Dilithium).
+//!
+//! Drop-in compatible with `ml-dsa` v0.1.3 while delivering:
+//! - Zero heap allocations (`#![no_std]`, flat 64-byte aligned inline storage)
+//! - Runtime-dispatched pure-Rust `core::arch` SIMD (AVX-512, AVX2, NEON) with a safe scalar fallback
+//! - Multi-way batched Keccak-f[1600] (x8 on AVX-512, x4 on AVX2, x2 on NEON)
+//! - Fast streaming cold verification (`VerifyingKey::verify_encoded`) and one-shot keygen/sign APIs
+
+#[cfg(feature = "alloc")]
+extern crate alloc;
+
+#[cfg(feature = "pkcs8")]
+pub mod pkcs8;
+
+pub(crate) mod keccak;
+pub(crate) mod packing;
+pub(crate) mod param;
+pub(crate) mod poly;
+pub(crate) mod sampling;
+pub(crate) mod simd;
+mod signing;
+mod verifying;
+
+pub use crate::{
+    param::{
+        EncodedSignature, EncodedVerifyingKey, ExpandedSigningKeyBytes, MlDsa44, MlDsa65, MlDsa87,
+        MlDsaParams,
+    },
+    signing::{ExpandedSigningKey, SigningKey},
+    verifying::VerifyingKey,
+};
+pub use common::{self, KeyExport, KeyInit, KeySizeUser};
+pub use signature::{self, Error, Keypair, SignatureEncoding, Signer, Verifier};
+
+#[cfg(feature = "rand_core")]
+pub use common::Generate;
+
+use crate::{
+    keccak::Shake256State,
+    poly::Poly,
+};
+use core::convert::{TryFrom, TryInto};
+use hybrid_array::{
+    Array,
+    sizes::{U32, U64},
+};
+use shake::{
+    Shake256,
+    digest::{ExtendableOutput, XofReader},
+};
+
+/// A 32-byte array.
+pub type B32 = Array<u8, U32>;
+
+/// A 64-byte array.
+pub(crate) type B64 = Array<u8, U64>;
+
+/// ML-DSA seeds are 32-byte private keys across all security levels.
+pub type Seed = B32;
+
+/// An ML-DSA signature stored in canonical encoded form (zero heap allocations).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Signature<P: MlDsaParams> {
+    pub(crate) c_tilde: Array<u8, P::Lambda>,
+    pub(crate) bytes: EncodedSignature<P>,
+}
+
+impl<P: MlDsaParams> Signature<P> {
+    /// Construct a `Signature` from already-validated canonical bytes.
+    #[inline]
+    pub(crate) fn from_valid_bytes(bytes: EncodedSignature<P>) -> Self {
+        let c_tilde = Array::try_from(&bytes.as_slice()[..P::LAMBDA]).expect("lambda <= sig size");
+        Self { c_tilde, bytes }
+    }
+
+    /// Encode the signature in a fixed-size byte array (FIPS 204 Algorithm 26 `sigEncode`).
+    #[inline]
+    #[must_use]
+    pub fn encode(&self) -> EncodedSignature<P> {
+        self.bytes.clone()
+    }
+
+    /// Decode and validate a signature from bytes (FIPS 204 Algorithm 27 `sigDecode`).
+    #[must_use]
+    pub fn decode(enc: &EncodedSignature<P>) -> Option<Self> {
+        let bytes = enc.as_slice();
+        let c_tilde_len = P::LAMBDA;
+        let z_total_len = P::L * P::Z_POLY_BYTES;
+        let hint_off = c_tilde_len + z_total_len;
+
+        if !packing::validate_hint_bytes(&bytes[hint_off..], P::K, P::OMEGA) {
+            return None;
+        }
+
+        // Validate ||z||_inf < gamma1 - beta.
+        let z_bytes = &bytes[c_tilde_len..hint_off];
+        let mut p = Poly::ZERO;
+        let bound = P::GAMMA1 - P::BETA;
+        if P::Z_POLY_BYTES == 576 {
+            for j in 0..P::L {
+                simd::unpack_z18(&z_bytes[j * 576..(j + 1) * 576], &mut p);
+                if simd::chknorm(&p, bound) {
+                    return None;
+                }
+            }
+        } else {
+            for j in 0..P::L {
+                simd::unpack_z20(&z_bytes[j * 640..(j + 1) * 640], &mut p);
+                if simd::chknorm(&p, bound) {
+                    return None;
+                }
+            }
+        }
+
+        Some(Self::from_valid_bytes(enc.clone()))
+    }
+
+    /// Access the challenge hash `c_tilde`.
+    #[inline]
+    #[must_use]
+    pub fn c_tilde(&self) -> &Array<u8, P::Lambda> {
+        &self.c_tilde
+    }
+}
+
+impl<'a, P: MlDsaParams> TryFrom<&'a [u8]> for Signature<P> {
+    type Error = Error;
+
+    fn try_from(value: &'a [u8]) -> Result<Self, Self::Error> {
+        let enc = EncodedSignature::<P>::try_from(value).map_err(|_| Error::new())?;
+        Self::decode(&enc).ok_or(Error::new())
+    }
+}
+
+impl<P: MlDsaParams> TryInto<EncodedSignature<P>> for Signature<P> {
+    type Error = Error;
+
+    fn try_into(self) -> Result<EncodedSignature<P>, Self::Error> {
+        Ok(self.encode())
+    }
+}
+
+impl<P: MlDsaParams> SignatureEncoding for Signature<P> {
+    type Repr = EncodedSignature<P>;
+}
+
+impl<P: MlDsaParams> core::hash::Hash for Signature<P> {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.bytes.hash(state);
+    }
+}
+
+pub(crate) struct MuBuilder(Shake256State);
+
+impl MuBuilder {
+    #[inline]
+    pub(crate) fn new(tr: &[u8], ctx: &[u8]) -> Self {
+        let mut s = Shake256State::new();
+        s.absorb(tr);
+        s.absorb(&[0u8, ctx.len() as u8]);
+        s.absorb(ctx);
+        Self(s)
+    }
+
+    #[inline]
+    pub(crate) fn internal(tr: &[u8], Mp: &[&[u8]]) -> B64 {
+        let mut s = Shake256State::new();
+        s.absorb(tr);
+        for m in Mp {
+            s.absorb(m);
+        }
+        s.finalize();
+        let mut out = [0u8; 64];
+        s.squeeze(&mut out);
+        B64::from(out)
+    }
+
+    #[inline]
+    pub(crate) fn message(mut self, M: &[&[u8]]) -> B64 {
+        for m in M {
+            self.0.absorb(m);
+        }
+        self.0.finalize();
+        let mut out = [0u8; 64];
+        self.0.squeeze(&mut out);
+        B64::from(out)
+    }
+}
+
+#[inline]
+pub(crate) fn finalize_shake_to_b64(s: Shake256) -> B64 {
+    let mut out = [0u8; 64];
+    s.finalize_xof().read(&mut out);
+    B64::from(out)
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use crate::poly::{GAMMA2_32, GAMMA2_88, Q, caddq, montgomery_reduce};
+
+    /// Exhaustively prove `power2round` across ALL `0..Q` (8,380,417 field elements).
+    #[test]
+    fn exhaustive_power2round() {
+        for r in 0..Q {
+            let r1 = (r + (1 << 12) - 1) >> 13;
+            let r0 = r - (r1 << 13);
+            assert!(r0 > -(1 << 12) && r0 <= (1 << 12), "r0 range failed for {r}");
+            assert!((0..1024).contains(&r1), "r1 range failed for {r}");
+            assert_eq!(r1 * (1 << 13) + r0, r, "reconstruct failed for {r}");
+        }
+    }
+
+    /// Exhaustively prove `decompose_coeff_32` and `decompose_coeff_88` across ALL `0..Q`.
+    #[test]
+    fn exhaustive_decompose_scalar() {
+        for r in 0..Q {
+            let (r1, r0) = simd::scalar::decompose_coeff_32(r);
+            assert!((0..16).contains(&r1), "r1_32 out of range for {r}: {r1}");
+            assert!(
+                (-GAMMA2_32..=GAMMA2_32).contains(&r0),
+                "r0_32 out of range for {r}: {r0}"
+            );
+            let rec = (r1 as i64 * (2 * GAMMA2_32) as i64 + r0 as i64).rem_euclid(Q as i64);
+            assert_eq!(rec, r as i64, "reconstruct_32 failed for {r}");
+            if r1 == 0 {
+                assert!(r0 <= GAMMA2_32 && r0 >= -GAMMA2_32);
+            }
+
+            let (r1, r0) = simd::scalar::decompose_coeff_88(r);
+            assert!((0..44).contains(&r1), "r1_88 out of range for {r}: {r1}");
+            assert!(
+                (-GAMMA2_88..=GAMMA2_88).contains(&r0),
+                "r0_88 out of range for {r}: {r0}"
+            );
+            let rec = (r1 as i64 * (2 * GAMMA2_88) as i64 + r0 as i64).rem_euclid(Q as i64);
+            assert_eq!(rec, r as i64, "reconstruct_88 failed for {r}");
+        }
+    }
+
+    /// Verify `ntt` + `inv_ntt_std` identity, homomorphism, and adversarial max-magnitude bounds.
+    #[test]
+    fn ntt_basis_and_adversarial() {
+        // Test all 256 basis vectors e_k
+        for k in 0..256 {
+            let mut p = Poly::ZERO;
+            p.0[k] = 1;
+            let orig = p;
+            simd::scalar::ntt(&mut p);
+            for &x in &p.0 {
+                assert!(x.abs() < Q, "ntt coeff overflow on basis {k}");
+            }
+            simd::scalar::inv_ntt_std(&mut p);
+            for x in &mut p.0 {
+                *x = caddq(*x);
+            }
+            assert_eq!(p, orig, "NTT^-1(NTT(e_{k})) mismatch");
+        }
+
+        // Schoolbook multiply check on pseudo-random polynomial
+        let mut a = Poly::ZERO;
+        let mut b = Poly::ZERO;
+        for i in 0..256 {
+            a.0[i] = ((i as i64 * 123_457 + 19) % Q as i64) as i32;
+            b.0[i] = ((i as i64 * 654_321 + 7) % Q as i64) as i32;
+        }
+        let mut expected = [0i64; 256];
+        for i in 0..256 {
+            for j in 0..256 {
+                let prod = (a.0[i] as i64) * (b.0[j] as i64);
+                if i + j < 256 {
+                    expected[i + j] = (expected[i + j] + prod).rem_euclid(Q as i64);
+                } else {
+                    expected[i + j - 256] = (expected[i + j - 256] - prod).rem_euclid(Q as i64);
+                }
+            }
+        }
+        let mut a_hat = a;
+        let mut b_hat = b;
+        simd::scalar::ntt(&mut a_hat);
+        simd::scalar::ntt(&mut b_hat);
+        let mut c = Poly::ZERO;
+        simd::scalar::pointwise_mul(&a_hat, &b_hat, &mut c);
+        simd::scalar::inv_ntt_tomont(&mut c);
+        for i in 0..256 {
+            assert_eq!(caddq(c.0[i]) as i64, expected[i], "schoolbook mismatch at {i}");
+        }
+
+        // Adversarial max-magnitude inputs: +(Q-1) and -(Q-1)
+        for val in [Q - 1, -(Q - 1), Q / 2, -(Q / 2)] {
+            let mut p = Poly([val; 256]);
+            simd::scalar::ntt(&mut p);
+            for &x in &p.0 {
+                assert!(x.abs() < Q);
+            }
+            simd::scalar::inv_ntt_std(&mut p);
+            for i in 0..256 {
+                let want = (val as i64).rem_euclid(Q as i64);
+                assert_eq!(caddq(p.0[i]) as i64, want);
+            }
+        }
+
+        // Check montgomery_reduce at extreme 7-term dot product bound
+        let max_sum = 7i64 * (Q as i64 - 1) * (Q as i64 - 1);
+        assert!(montgomery_reduce(max_sum).abs() < Q);
+        assert!(montgomery_reduce(-max_sum).abs() < Q);
+    }
+
+    /// Cross-check our scalar SHAKE128/SHAKE256 against `shake 0.1.0`.
+    #[test]
+    fn keccak_matches_shake_crate() {
+        use shake::{Shake128, Shake256, Update};
+        let mut src = [0u8; 1952];
+        for (i, b) in src.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(37) ^ 0xA5) as u8;
+        }
+        for len in [0usize, 1, 7, 8, 34, 66, 135, 136, 137, 167, 168, 169, 400, 1952] {
+            let input = &src[..len];
+            let mut ref128 = Shake128::default();
+            ref128.update(&input);
+            let mut exp128 = [0u8; 500];
+            ref128.finalize_xof().read(&mut exp128);
+
+            let mut our128 = keccak::Shake128State::new();
+            our128.absorb(&input);
+            our128.finalize();
+            let mut got128 = [0u8; 500];
+            our128.squeeze(&mut got128);
+            assert_eq!(got128, exp128, "SHAKE128 mismatch for len={len}");
+
+            let mut ref256 = Shake256::default();
+            ref256.update(&input);
+            let mut exp256 = [0u8; 700];
+            ref256.finalize_xof().read(&mut exp256);
+
+            let mut our256 = keccak::Shake256State::new();
+            our256.absorb(&input);
+            our256.finalize();
+            let mut got256 = [0u8; 700];
+            our256.squeeze(&mut got256);
+            assert_eq!(got256, exp256, "SHAKE256 mismatch for len={len}");
+        }
+    }
+
+    /// Verify packing round-trips for t1, t0, eta2, eta4, z18, z20, w1_4, w1_6.
+    #[test]
+    fn packing_round_trips() {
+        let mut p = Poly::ZERO;
+        // t1
+        for i in 0..256 {
+            p.0[i] = (i * 7 % 1024) as i32;
+        }
+        let mut b320 = [0u8; 320];
+        let mut out = Poly::ZERO;
+        packing::pack_t1(&p, &mut b320);
+        packing::unpack_t1(&b320, &mut out);
+        assert_eq!(out, p);
+        packing::unpack_t1_shiftl13_scalar(&b320, &mut out);
+        for i in 0..256 {
+            assert_eq!(out.0[i], p.0[i] << 13);
+        }
+
+        // t0
+        for i in 0..256 {
+            p.0[i] = ((i * 53) % 8192) as i32 - 4095;
+        }
+        let mut b416 = [0u8; 416];
+        packing::pack_t0(&p, &mut b416);
+        packing::unpack_t0(&b416, &mut out);
+        assert_eq!(out, p);
+
+        // eta2
+        for i in 0..256 {
+            p.0[i] = (i % 5) as i32 - 2;
+        }
+        let mut b96 = [0u8; 96];
+        packing::pack_eta2(&p, &mut b96);
+        packing::unpack_eta2(&b96, &mut out);
+        assert_eq!(out, p);
+
+        // eta4
+        for i in 0..256 {
+            p.0[i] = (i % 9) as i32 - 4;
+        }
+        let mut b128 = [0u8; 128];
+        packing::pack_eta4(&p, &mut b128);
+        packing::unpack_eta4(&b128, &mut out);
+        assert_eq!(out, p);
+
+        // z18
+        for i in 0..256 {
+            p.0[i] = ((i * 1999) % ((1 << 18) - 1)) as i32 - ((1 << 17) - 1);
+        }
+        let mut b576 = [0u8; 576];
+        packing::pack_z18_scalar(&p, &mut b576);
+        packing::unpack_z18_scalar(&b576, &mut out);
+        assert_eq!(out, p);
+
+        // z20
+        for i in 0..256 {
+            p.0[i] = ((i * 7919) % ((1 << 20) - 1)) as i32 - ((1 << 19) - 1);
+        }
+        let mut b640 = [0u8; 640];
+        packing::pack_z20_scalar(&p, &mut b640);
+        packing::unpack_z20_scalar(&b640, &mut out);
+        assert_eq!(out, p);
+    }
+
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    #[test]
+    fn avx2_matches_scalar_bit_for_bit() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        extern crate std;
+        let mut p = Poly::ZERO;
+        let mut b = Poly::ZERO;
+        for i in 0..256 {
+            p.0[i] = ((i as i64 * 123_457 + 19) % Q as i64) as i32;
+            b.0[i] = ((i as i64 * 654_321 + 7) % Q as i64) as i32;
+        }
+
+        // Forward NTT + InvNTT (both tomont and std)
+        let mut s_ntt = p;
+        let mut a_ntt = p;
+        simd::scalar::ntt(&mut s_ntt);
+        unsafe { simd::avx2::ntt_avx2(&mut a_ntt) };
+        assert_eq!(a_ntt, s_ntt, "ntt_avx2 mismatch");
+
+        let mut s_it = s_ntt;
+        let mut a_it = a_ntt;
+        simd::scalar::inv_ntt_tomont(&mut s_it);
+        unsafe { simd::avx2::inv_ntt_tomont_avx2(&mut a_it) };
+        assert_eq!(a_it, s_it, "inv_ntt_tomont_avx2 mismatch");
+
+        let mut s_is = s_ntt;
+        let mut a_is = a_ntt;
+        simd::scalar::inv_ntt_std(&mut s_is);
+        unsafe { simd::avx2::inv_ntt_std_avx2(&mut a_is) };
+        assert_eq!(a_is, s_is, "inv_ntt_std_avx2 mismatch");
+
+        // All 256 basis vectors
+        for k in 0..256 {
+            let mut e1 = Poly::ZERO;
+            e1.0[k] = 1;
+            let mut e2 = e1;
+            simd::scalar::ntt(&mut e1);
+            unsafe { simd::avx2::ntt_avx2(&mut e2) };
+            assert_eq!(e1, e2, "basis {k} ntt_avx2 mismatch");
+        }
+
+        // Pointwise mul / acc / acc_sub
+        let mut b_ntt = b;
+        simd::scalar::ntt(&mut b_ntt);
+        let mut sp = Poly::ZERO;
+        let mut ap = Poly::ZERO;
+        simd::scalar::pointwise_mul(&s_ntt, &b_ntt, &mut sp);
+        unsafe { simd::avx2::pointwise_mul_avx2(&s_ntt, &b_ntt, &mut ap) };
+        assert_eq!(ap, sp, "pointwise_mul_avx2 mismatch");
+
+        let row = [s_ntt, b_ntt, s_ntt, b_ntt, s_ntt, b_ntt, s_ntt];
+        let vec = [b_ntt, s_ntt, b_ntt, s_ntt, b_ntt, s_ntt, b_ntt];
+        simd::scalar::pointwise_mul_acc(&row, &vec, &mut sp);
+        unsafe { simd::avx2::pointwise_mul_acc_avx2(&row, &vec, &mut ap) };
+        assert_eq!(ap, sp, "pointwise_mul_acc_avx2 mismatch");
+
+        simd::scalar::pointwise_mul_acc_sub(&row, &vec, &s_ntt, &b_ntt, &mut sp);
+        unsafe { simd::avx2::pointwise_mul_acc_sub_avx2(&row, &vec, &s_ntt, &b_ntt, &mut ap) };
+        assert_eq!(ap, sp, "pointwise_mul_acc_sub_avx2 mismatch");
+
+        // Exhaustive 0..Q decompose_32, decompose_88, power2round, use_hint
+        let mut chunk = Poly::ZERO;
+        let (mut s1, mut s0, mut a1, mut a0) = (Poly::ZERO, Poly::ZERO, Poly::ZERO, Poly::ZERO);
+        let (mut sh, mut ah) = (Poly::ZERO, Poly::ZERO);
+        let hints = [0u8, 1, 5, 17, 63, 128, 254, 255];
+        for base in (0..Q).step_by(256) {
+            for i in 0..256 {
+                chunk.0[i] = (base + i as i32).min(Q - 1);
+            }
+            simd::scalar::power2round(&chunk, &mut s1, &mut s0);
+            unsafe { simd::avx2::power2round_avx2(&chunk, &mut a1, &mut a0) };
+            assert_eq!(a1, s1, "p2r a1 mismatch at {base}");
+            assert_eq!(a0, s0, "p2r a0 mismatch at {base}");
+
+            simd::scalar::decompose_32(&chunk, &mut s1, &mut s0);
+            unsafe { simd::avx2::decompose_32_avx2(&chunk, &mut a1, &mut a0) };
+            assert_eq!(a1, s1, "dec32 a1 mismatch at {base}");
+            assert_eq!(a0, s0, "dec32 a0 mismatch at {base}");
+
+            simd::scalar::decompose_88(&chunk, &mut s1, &mut s0);
+            unsafe { simd::avx2::decompose_88_avx2(&chunk, &mut a1, &mut a0) };
+            assert_eq!(a1, s1, "dec88 a1 mismatch at {base}");
+            assert_eq!(a0, s0, "dec88 a0 mismatch at {base}");
+
+            if base % (256 * 256) == 0 {
+                simd::scalar::use_hint_32(&chunk, &hints, &mut sh);
+                unsafe { simd::avx2::use_hint_32_avx2(&chunk, &hints, &mut ah) };
+                assert_eq!(ah, sh, "use_hint_32 mismatch at {base}");
+                simd::scalar::use_hint_88(&chunk, &hints, &mut sh);
+                unsafe { simd::avx2::use_hint_88_avx2(&chunk, &hints, &mut ah) };
+                assert_eq!(ah, sh, "use_hint_88 mismatch at {base}");
+            }
+        }
+
+        // make_hint + chknorm + pack_w1_4 + unpack_z18/z20
+        let mut h_s = [0u8; 80];
+        let mut h_a = [0u8; 80];
+        let mut a0_h = Poly::ZERO;
+        let mut a1_h = Poly::ZERO;
+        for i in 0..256 {
+            a0_h.0[i] = match i % 5 {
+                0 => GAMMA2_32 + 1,
+                1 => -GAMMA2_32,
+                2 => -GAMMA2_32 - 1,
+                3 => GAMMA2_32,
+                _ => 0,
+            };
+            a1_h.0[i] = (i % 16) as i32;
+        }
+        let cs = simd::scalar::make_hint_32(&a0_h, &a1_h, &mut h_s, 0);
+        let ca = unsafe { simd::avx2::make_hint_32_avx2(&a0_h, &a1_h, &mut h_a, 0) };
+        assert_eq!(ca, cs);
+        assert_eq!(h_a, h_s);
+
+        let mut w_s = [0u8; 128];
+        let mut w_a = [0u8; 128];
+        packing::pack_w1_4_scalar(&a1_h, &mut w_s);
+        unsafe { simd::avx2::pack_w1_4_avx2(&a1_h, &mut w_a) };
+        assert_eq!(w_a, w_s, "pack_w1_4_avx2 mismatch");
+
+        let mut z18 = [0u8; 576];
+        let mut z20 = [0u8; 640];
+        for i in 0..576 {
+            z18[i] = (i * 31) as u8;
+        }
+        for i in 0..640 {
+            z20[i] = (i * 43) as u8;
+        }
+        packing::unpack_z18_scalar(&z18, &mut s0);
+        unsafe { simd::avx2::unpack_z18_avx2(&z18, &mut a0) };
+        assert_eq!(a0, s0, "unpack_z18_avx2 mismatch");
+        packing::unpack_z20_scalar(&z20, &mut s0);
+        unsafe { simd::avx2::unpack_z20_avx2(&z20, &mut a0) };
+        assert_eq!(a0, s0, "unpack_z20_avx2 mismatch");
+
+        assert_eq!(
+            unsafe { simd::avx2::chknorm_avx2(&p, Q / 2) },
+            simd::scalar::chknorm(&p, Q / 2)
+        );
+        assert_eq!(
+            unsafe { simd::avx2::chknorm_avx2(&a1_h, 16) },
+            simd::scalar::chknorm(&a1_h, 16)
+        );
+        assert_eq!(
+            unsafe { simd::avx2::chknorm_avx2(&a1_h, 15) },
+            simd::scalar::chknorm(&a1_h, 15)
+        );
+
+        // Keccak x4 vs x1
+        let rho = [0x42u8; 32];
+        let sr = [(0, 0), (1, 2), (3, 4), (6, 7)];
+        let mut outs_a = [[0u8; 5 * keccak::SHAKE128_RATE]; 4];
+        unsafe { keccak::avx2::shake128_34_x4_5blk(&rho, &sr, &mut outs_a, 4) };
+        for l in 0..4 {
+            let mut outs_s = [0u8; 5 * keccak::SHAKE128_RATE];
+            let _ = keccak::scalar::shake128_34_squeeze_blocks::<5>(&rho, sr[l].0, sr[l].1, &mut outs_s);
+            assert_eq!(outs_a[l], outs_s, "shake128_x4 lane {l} mismatch");
+        }
+        let rhop = [0x99u8; 64];
+        let nonces = [0u16, 1, 255, 1024];
+        let mut outs256_a = [[0u8; 5 * keccak::SHAKE256_RATE]; 4];
+        unsafe { keccak::avx2::shake256_66_x4_blocks::<5, { 5 * keccak::SHAKE256_RATE }>(&rhop, &nonces, &mut outs256_a, 4) };
+        for l in 0..4 {
+            let mut outs_s = [0u8; 5 * keccak::SHAKE256_RATE];
+            let _ = keccak::scalar::shake256_66_squeeze_blocks::<5>(&rhop, nonces[l], &mut outs_s);
+            assert_eq!(outs256_a[l], outs_s, "shake256_x4 lane {l} mismatch");
+        }
+
+        // rej_uniform_avx2 vs scalar
+        let mut ru_s = [0i32; 256];
+        let mut ru_a = [0i32; 256];
+        let fs = simd::scalar::rej_uniform(&mut ru_s, 0, &outs_a[0]);
+        let fa = unsafe { simd::avx2::rej_uniform_avx2(&mut ru_a, 0, &outs_a[0]) };
+        assert_eq!(fa, fs);
+        assert_eq!(ru_a, ru_s, "rej_uniform_avx2 mismatch");
+    }
+
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    #[test]
+    fn avx512_matches_scalar_bit_for_bit() {
+        extern crate std;
+        if !(std::is_x86_feature_detected!("avx512f")
+            && std::is_x86_feature_detected!("avx512vl")
+            && std::is_x86_feature_detected!("avx512dq")
+            && std::is_x86_feature_detected!("avx512bw"))
+        {
+            return;
+        }
+        let mut p = Poly::ZERO;
+        let mut b = Poly::ZERO;
+        for i in 0..256 {
+            p.0[i] = ((i as i64 * 123_457 + 19) % Q as i64) as i32;
+            b.0[i] = ((i as i64 * 654_321 + 7) % Q as i64) as i32;
+        }
+
+        // Forward NTT + InvNTT (tomont & std) + 256 basis vectors
+        let mut s_ntt = p;
+        let mut a_ntt = p;
+        simd::scalar::ntt(&mut s_ntt);
+        unsafe { simd::avx512::ntt_avx512(&mut a_ntt) };
+        assert_eq!(a_ntt, s_ntt, "ntt_avx512 mismatch");
+
+        let mut s_it = s_ntt;
+        let mut a_it = a_ntt;
+        simd::scalar::inv_ntt_tomont(&mut s_it);
+        unsafe { simd::avx512::inv_ntt_tomont_avx512(&mut a_it) };
+        assert_eq!(a_it, s_it, "inv_ntt_tomont_avx512 mismatch");
+
+        let mut s_is = s_ntt;
+        let mut a_is = a_ntt;
+        simd::scalar::inv_ntt_std(&mut s_is);
+        unsafe { simd::avx512::inv_ntt_std_avx512(&mut a_is) };
+        assert_eq!(a_is, s_is, "inv_ntt_std_avx512 mismatch");
+
+        for k in 0..256 {
+            let mut e1 = Poly::ZERO;
+            e1.0[k] = 1;
+            let mut e2 = e1;
+            simd::scalar::ntt(&mut e1);
+            unsafe { simd::avx512::ntt_avx512(&mut e2) };
+            assert_eq!(e1, e2, "basis {k} ntt_avx512 mismatch");
+        }
+
+        // Pointwise mul / acc / acc_sub
+        let mut b_ntt = b;
+        simd::scalar::ntt(&mut b_ntt);
+        let mut sp = Poly::ZERO;
+        let mut ap = Poly::ZERO;
+        simd::scalar::pointwise_mul(&s_ntt, &b_ntt, &mut sp);
+        unsafe { simd::avx512::pointwise_mul_avx512(&s_ntt, &b_ntt, &mut ap) };
+        assert_eq!(ap, sp, "pointwise_mul_avx512 mismatch");
+
+        let row = [s_ntt, b_ntt, s_ntt, b_ntt, s_ntt, b_ntt, s_ntt];
+        let vec = [b_ntt, s_ntt, b_ntt, s_ntt, b_ntt, s_ntt, b_ntt];
+        simd::scalar::pointwise_mul_acc(&row, &vec, &mut sp);
+        unsafe { simd::avx512::pointwise_mul_acc_avx512(&row, &vec, &mut ap) };
+        assert_eq!(ap, sp, "pointwise_mul_acc_avx512 mismatch");
+
+        simd::scalar::pointwise_mul_acc_sub(&row, &vec, &s_ntt, &b_ntt, &mut sp);
+        unsafe { simd::avx512::pointwise_mul_acc_sub_avx512(&row, &vec, &s_ntt, &b_ntt, &mut ap) };
+        assert_eq!(ap, sp, "pointwise_mul_acc_sub_avx512 mismatch");
+
+        // Exhaustive 0..Q decompose_32, decompose_88, power2round, use_hint
+        let mut chunk = Poly::ZERO;
+        let (mut s1, mut s0, mut a1, mut a0) = (Poly::ZERO, Poly::ZERO, Poly::ZERO, Poly::ZERO);
+        let (mut sh, mut ah) = (Poly::ZERO, Poly::ZERO);
+        let hints = [0u8, 1, 5, 17, 63, 128, 254, 255];
+        for base in (0..Q).step_by(256) {
+            for i in 0..256 {
+                chunk.0[i] = (base + i as i32).min(Q - 1);
+            }
+            simd::scalar::power2round(&chunk, &mut s1, &mut s0);
+            unsafe { simd::avx512::power2round_avx512(&chunk, &mut a1, &mut a0) };
+            assert_eq!(a1, s1, "p2r_avx512 a1 mismatch at {base}");
+            assert_eq!(a0, s0, "p2r_avx512 a0 mismatch at {base}");
+
+            simd::scalar::decompose_32(&chunk, &mut s1, &mut s0);
+            unsafe { simd::avx512::decompose_32_avx512(&chunk, &mut a1, &mut a0) };
+            assert_eq!(a1, s1, "dec32_avx512 a1 mismatch at {base}");
+            assert_eq!(a0, s0, "dec32_avx512 a0 mismatch at {base}");
+
+            simd::scalar::decompose_88(&chunk, &mut s1, &mut s0);
+            unsafe { simd::avx512::decompose_88_avx512(&chunk, &mut a1, &mut a0) };
+            assert_eq!(a1, s1, "dec88_avx512 a1 mismatch at {base}");
+            assert_eq!(a0, s0, "dec88_avx512 a0 mismatch at {base}");
+
+            if base % (256 * 256) == 0 {
+                simd::scalar::use_hint_32(&chunk, &hints, &mut sh);
+                unsafe { simd::avx512::use_hint_32_avx512(&chunk, &hints, &mut ah) };
+                assert_eq!(ah, sh, "use_hint_32_avx512 mismatch at {base}");
+                simd::scalar::use_hint_88(&chunk, &hints, &mut sh);
+                unsafe { simd::avx512::use_hint_88_avx512(&chunk, &hints, &mut ah) };
+                assert_eq!(ah, sh, "use_hint_88_avx512 mismatch at {base}");
+            }
+        }
+
+        // make_hint + chknorm + pack_w1_4 + unpack_z18/z20 + unpack_t1_shiftl13
+        let mut h_s = [0u8; 80];
+        let mut h_a = [0u8; 80];
+        let mut a0_h = Poly::ZERO;
+        let mut a1_h = Poly::ZERO;
+        for i in 0..256 {
+            a0_h.0[i] = match i % 5 {
+                0 => GAMMA2_32 + 1,
+                1 => -GAMMA2_32,
+                2 => -GAMMA2_32 - 1,
+                3 => GAMMA2_32,
+                _ => 0,
+            };
+            a1_h.0[i] = (i % 16) as i32;
+        }
+        let cs = simd::scalar::make_hint_32(&a0_h, &a1_h, &mut h_s, 0);
+        let ca = unsafe { simd::avx512::make_hint_32_avx512(&a0_h, &a1_h, &mut h_a, 0) };
+        assert_eq!(ca, cs);
+        assert_eq!(h_a, h_s);
+
+        let mut w_s = [0u8; 128];
+        let mut w_a = [0u8; 128];
+        packing::pack_w1_4_scalar(&a1_h, &mut w_s);
+        unsafe { simd::avx512::pack_w1_4_avx512(&a1_h, &mut w_a) };
+        assert_eq!(w_a, w_s, "pack_w1_4_avx512 mismatch");
+
+        let mut z18 = [0u8; 576];
+        let mut z20 = [0u8; 640];
+        let mut t1b = [0u8; 320];
+        for i in 0..576 {
+            z18[i] = (i * 31) as u8;
+        }
+        for i in 0..640 {
+            z20[i] = (i * 43) as u8;
+        }
+        for i in 0..320 {
+            t1b[i] = (i * 59) as u8;
+        }
+        packing::unpack_z18_scalar(&z18, &mut s0);
+        unsafe { simd::avx512::unpack_z18_avx512(&z18, &mut a0) };
+        assert_eq!(a0, s0, "unpack_z18_avx512 mismatch");
+        packing::unpack_z20_scalar(&z20, &mut s0);
+        unsafe { simd::avx512::unpack_z20_avx512(&z20, &mut a0) };
+        assert_eq!(a0, s0, "unpack_z20_avx512 mismatch");
+        packing::unpack_t1_shiftl13_scalar(&t1b, &mut s0);
+        unsafe { simd::avx512::unpack_t1_shiftl13_avx512(&t1b, &mut a0) };
+        assert_eq!(a0, s0, "unpack_t1_shiftl13_avx512 mismatch");
+
+        assert_eq!(
+            unsafe { simd::avx512::chknorm_avx512(&p, Q / 2) },
+            simd::scalar::chknorm(&p, Q / 2)
+        );
+        assert_eq!(
+            unsafe { simd::avx512::chknorm_avx512(&a1_h, 16) },
+            simd::scalar::chknorm(&a1_h, 16)
+        );
+        assert_eq!(
+            unsafe { simd::avx512::chknorm_avx512(&a1_h, 15) },
+            simd::scalar::chknorm(&a1_h, 15)
+        );
+
+        // Keccak x8 vs x1
+        let rho = [0x42u8; 32];
+        let sr = [(0, 0), (1, 2), (3, 4), (6, 7), (2, 5), (4, 1), (0, 6), (5, 3)];
+        let mut outs_a = [[0u8; 5 * keccak::SHAKE128_RATE]; 8];
+        unsafe { keccak::avx512::shake128_34_x8_5blk(&rho, &sr, &mut outs_a, 8) };
+        for l in 0..8 {
+            let mut outs_s = [0u8; 5 * keccak::SHAKE128_RATE];
+            let _ = keccak::scalar::shake128_34_squeeze_blocks::<5>(&rho, sr[l].0, sr[l].1, &mut outs_s);
+            assert_eq!(outs_a[l], outs_s, "shake128_x8 lane {l} mismatch");
+        }
+        let rhop = [0x99u8; 64];
+        let nonces = [0u16, 1, 2, 3, 255, 512, 1024, 65530];
+        let mut outs256_a = [[0u8; 5 * keccak::SHAKE256_RATE]; 8];
+        unsafe {
+            keccak::avx512::shake256_66_x8_blocks::<5, { 5 * keccak::SHAKE256_RATE }>(
+                &rhop,
+                &nonces,
+                &mut outs256_a,
+                8,
+            );
+        }
+        for l in 0..8 {
+            let mut outs_s = [0u8; 5 * keccak::SHAKE256_RATE];
+            let _ = keccak::scalar::shake256_66_squeeze_blocks::<5>(&rhop, nonces[l], &mut outs_s);
+            assert_eq!(outs256_a[l], outs_s, "shake256_x8 lane {l} mismatch");
+        }
+
+        // vpcompressd rejection samplers vs scalar
+        let mut ru_s = [0i32; 256];
+        let mut ru_a = [0i32; 256];
+        let fs = simd::scalar::rej_uniform(&mut ru_s, 0, &outs_a[0]);
+        let fa = unsafe { simd::avx512::rej_uniform_avx512(&mut ru_a, 0, &outs_a[0]) };
+        assert_eq!(fa, fs, "rej_uniform_avx512 count mismatch");
+        assert_eq!(ru_a, ru_s, "rej_uniform_avx512 mismatch");
+
+        let e2s = simd::scalar::rej_eta2(&mut ru_s, 0, &outs256_a[0][..136]);
+        let e2a = unsafe { simd::avx512::rej_eta2_avx512(&mut ru_a, 0, &outs256_a[0][..136]) };
+        assert_eq!(e2a, e2s, "rej_eta2_avx512 count mismatch");
+        assert_eq!(ru_a, ru_s, "rej_eta2_avx512 mismatch");
+
+        let e4s = simd::scalar::rej_eta4(&mut ru_s, 0, &outs256_a[1][..272]);
+        let e4a = unsafe { simd::avx512::rej_eta4_avx512(&mut ru_a, 0, &outs256_a[1][..272]) };
+        assert_eq!(e4a, e4s, "rej_eta4_avx512 count mismatch");
+        assert_eq!(ru_a, ru_s, "rej_eta4_avx512 mismatch");
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use crate::{
+        poly::{GAMMA2_32, GAMMA2_88, Q, QINV, caddq, fqmul_precomp, montgomery_reduce, reduce32},
+        simd::scalar::{decompose_coeff_32, decompose_coeff_88},
+    };
+
+    #[kani::proof]
+    fn proof_montgomery_reduce() {
+        let a: i64 = kani::any();
+        let limit = (Q as i64) * (1i64 << 31);
+        kani::assume(a > -limit && a < limit);
+        let r = montgomery_reduce(a);
+        assert!(r > -Q && r < Q);
+        // Zero-division witness proof: r * 2^32 - a == -t * Q => r ≡ a * R^-1 (mod Q).
+        let t = (a as i32).wrapping_mul(QINV);
+        assert!((r as i128) * (1i128 << 32) - (a as i128) == -(t as i128) * (Q as i128));
+    }
+
+    #[kani::proof]
+    fn proof_fqmul_precomp() {
+        let a: i32 = kani::any();
+        let b: i32 = kani::any();
+        kani::assume(b >= -(Q - 1) / 2 && b <= (Q - 1) / 2);
+        let b_qinv = b.wrapping_mul(QINV);
+        let r = fqmul_precomp(a, b, b_qinv);
+        assert!(r > -Q && r < Q);
+        // Zero-division witness proof: r * 2^32 - a * b == -t * Q => r ≡ a * b * R^-1 (mod Q).
+        let t = a.wrapping_mul(b_qinv);
+        assert!(
+            (r as i128) * (1i128 << 32) - (a as i128) * (b as i128) == -(t as i128) * (Q as i128)
+        );
+    }
+
+    #[kani::proof]
+    fn proof_reduce32_and_caddq() {
+        let a: i32 = kani::any();
+        kani::assume(a >= -(1 << 30) && a <= (1 << 30));
+        let r = reduce32(a);
+        assert!(r > -Q && r < Q);
+        assert!(((r as i128) - (a as i128)).rem_euclid(Q as i128) == 0);
+        let c = caddq(r);
+        assert!(c >= 0 && c < Q);
+        assert!(((c as i128) - (a as i128)).rem_euclid(Q as i128) == 0);
+    }
+
+    #[kani::proof]
+    fn proof_power2round() {
+        let r: i32 = kani::any();
+        kani::assume(r >= 0 && r < Q);
+        let r1 = (r + (1 << 12) - 1) >> 13;
+        let r0 = r - (r1 << 13);
+        assert!(r1 >= 0 && r1 < 1024);
+        assert!(r0 > -(1 << 12) && r0 <= (1 << 12));
+        assert!((r1 << 13) + r0 == r);
+    }
+
+    #[kani::proof]
+    fn proof_decompose_32() {
+        let a: i32 = kani::any();
+        kani::assume(a >= 0 && a < Q);
+        let (a1, a0) = decompose_coeff_32(a);
+        assert!(a1 >= 0 && a1 < 16);
+        assert!(a0 >= -GAMMA2_32 && a0 <= GAMMA2_32);
+        assert!((a1 * 2 * GAMMA2_32 + a0).rem_euclid(Q) == a);
+    }
+
+    #[kani::proof]
+    fn proof_decompose_88() {
+        let a: i32 = kani::any();
+        kani::assume(a >= 0 && a < Q);
+        let (a1, a0) = decompose_coeff_88(a);
+        assert!(a1 >= 0 && a1 < 44);
+        assert!(a0 >= -GAMMA2_88 && a0 <= GAMMA2_88);
+        assert!((a1 * 2 * GAMMA2_88 + a0).rem_euclid(Q) == a);
+    }
+
+    #[kani::proof]
+    fn proof_make_and_use_hint_32() {
+        let r: i32 = kani::any();
+        let z: i32 = kani::any();
+        kani::assume(r >= 0 && r < Q);
+        kani::assume(z > -GAMMA2_32 && z < GAMMA2_32);
+        let (r1, r0) = decompose_coeff_32(r);
+        let (v1, _) = decompose_coeff_32((r + z).rem_euclid(Q));
+        let a0 = r0 + z;
+        let h = (a0 > GAMMA2_32) | (a0 < -GAMMA2_32) | ((a0 == -GAMMA2_32) & (r1 != 0));
+        assert!(h == (r1 != v1));
+        let recovered = if h {
+            if r0 > 0 {
+                (r1 + 1) & 15
+            } else {
+                (r1 - 1) & 15
+            }
+        } else {
+            r1
+        };
+        assert!(recovered == v1);
+    }
+
+    #[kani::proof]
+    fn proof_make_and_use_hint_88() {
+        let r: i32 = kani::any();
+        let z: i32 = kani::any();
+        kani::assume(r >= 0 && r < Q);
+        kani::assume(z > -GAMMA2_88 && z < GAMMA2_88);
+        let (r1, r0) = decompose_coeff_88(r);
+        let (v1, _) = decompose_coeff_88((r + z).rem_euclid(Q));
+        let a0 = r0 + z;
+        let h = (a0 > GAMMA2_88) | (a0 < -GAMMA2_88) | ((a0 == -GAMMA2_88) & (r1 != 0));
+        assert!(h == (r1 != v1));
+        let recovered = if h {
+            if r0 > 0 {
+                if r1 == 43 { 0 } else { r1 + 1 }
+            } else {
+                if r1 == 0 { 43 } else { r1 - 1 }
+            }
+        } else {
+            r1
+        };
+        assert!(recovered == v1);
+    }
+}

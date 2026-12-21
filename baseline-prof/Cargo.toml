@@ -1,0 +1,21 @@
+[package]
+name = "baseline-prof"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "baseline-prof"
+path = "src/main.rs"
+
+[[bin]]
+name = "alloc-prof"
+path = "src/bin/alloc_prof.rs"
+
+[dependencies]
+ml-dsa = "=0.1.3"
+instrumented-ml-dsa = { path = "instrumented-ml-dsa" }
+libcrux-ml-dsa = "=0.0.13"
+module-lattice = { version = "0.2.7", features = ["alloc", "ctutils"] }
+shake = "0.1.0"
+hybrid-array = { version = "0.4", features = ["alloc", "extra-sizes"] }
+signature = { version = "3", features = ["alloc", "digest"] }
