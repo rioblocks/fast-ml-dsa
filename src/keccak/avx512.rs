@@ -1,4 +1,4 @@
-//! x86_64 AVX-512 8-way batched Keccak-f[1600] (`SHAKE128` / `SHAKE256`).
+//! x86_64 AVX-512 8-way batched Keccak-f\[1600\] (`SHAKE128` / `SHAKE256`).
 //!
 //! Exploits `vpternlogq` (`0x96` for 3-way XOR, `0xD2` for Chi `a ^ (~b & c)`)
 //! and single-instruction `vprolq` (`_mm512_rol_epi64`), keeping all 25 lanes
@@ -81,7 +81,7 @@ unsafe fn zeroize_zmm_state(state: &mut [__m512i; 25]) {
     }
 }
 
-/// 8-way parallel Keccak-f[1600] permutation on 8 independent 25-lane states.
+/// 8-way parallel Keccak-f\[1600\] permutation on 8 independent 25-lane states.
 ///
 /// Kept as a 1-round loop (benchmarked faster than 2-round unroll on Zen 5: 153.3 vs 162.2 ns)
 /// and `#[inline(never)]` so the 25-lane state stays cleanly in ZMM registers when called

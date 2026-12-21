@@ -1,5 +1,5 @@
 //! FIPS 204 sampling routines (`ExpandA`, `ExpandS`, `ExpandMask`, `SampleInBall`)
-//! using batched multi-way Keccak-f[1600] and SIMD rejection sampling.
+//! using batched multi-way Keccak-f\[1600\] and SIMD rejection sampling.
 
 use crate::{
     keccak::{self, SHAKE128_RATE, SHAKE256_RATE, Shake256State},
@@ -89,7 +89,7 @@ pub(crate) fn expand_a_into<P: ParamSpec>(rho: &[u8; 32], a_hat: &mut [Poly]) {
 
 /// Streaming cold verification helper: computes `w'_approx = A_hat * z_hat - c_hat * t1_2d_hat`
 /// directly from `rho`, `z_hat`, `c_hat`, `t1_2d_hat` without storing the `K x L` matrix `A_hat`.
-/// Batches across rows in full groups of 8 polynomials via multi-way Keccak-f[1600]
+/// Batches across rows in full groups of 8 polynomials via multi-way Keccak-f\[1600\]
 /// (2 calls for ML-DSA-44, 4 for ML-DSA-65, 7 for ML-DSA-87 instead of `K` partially filled calls).
 pub(crate) fn expand_a_mul_acc_sub<P: ParamSpec>(
     rho: &[u8; 32],

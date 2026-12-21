@@ -1,4 +1,4 @@
-//! Fast pure-Rust scalar Keccak-f[1600] and SHAKE128/SHAKE256 sponge states.
+//! Fast pure-Rust scalar Keccak-f\[1600\] and SHAKE128/SHAKE256 sponge states.
 //!
 //! Uses XKCP 6-lane complementing (`{abe, abi, ago, aki, ami, asa}`) to cut NOT operations
 //! from 25 down to 5 per round (100% safe Rust).
@@ -9,7 +9,7 @@ use zeroize::Zeroize;
 pub(crate) const SHAKE128_RATE: usize = 168;
 pub(crate) const SHAKE256_RATE: usize = 136;
 
-/// Keccak-f[1600] round constants (24 rounds).
+/// Keccak-f\[1600\] round constants (24 rounds).
 pub(crate) const RC: [u64; 24] = [
     0x0000_0000_0000_0001,
     0x0000_0000_0000_8082,
@@ -37,7 +37,7 @@ pub(crate) const RC: [u64; 24] = [
     0x8000_0000_8000_8008,
 ];
 
-/// Keccak-f[1600] 24-round scalar permutation (lane-complemented, 2-round unrolled).
+/// Keccak-f\[1600\] 24-round scalar permutation (lane-complemented, 2-round unrolled).
 ///
 /// Maintained complement mask: `{abe, abi, ago, aki, ami, asa}` (indices `1, 2, 8, 12, 17, 20`),
 /// reducing per-round inversions from 25 down to 5 with zero `unsafe` code.

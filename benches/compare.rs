@@ -357,7 +357,7 @@ macro_rules! bench_param {
         let l_vc = bench_op(
             |_| {
                 for i in 0..CORPUS_LEN {
-                    black_box(libcrux_ml_dsa::$lc::verify(
+                    let _ = black_box(libcrux_ml_dsa::$lc::verify(
                         &l_kps[i].verification_key,
                         &$msgs[i],
                         &$ctxs[i],

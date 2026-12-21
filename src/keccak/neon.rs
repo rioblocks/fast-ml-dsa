@@ -1,4 +1,4 @@
-//! aarch64 NEON 2-way batched Keccak-f[1600] (`SHAKE128` / `SHAKE256`).
+//! aarch64 NEON 2-way batched Keccak-f\[1600\] (`SHAKE128` / `SHAKE256`).
 //!
 //! Uses only baseline ARMv8-A NEON intrinsics (safe on all `aarch64` CPUs).
 
@@ -69,7 +69,7 @@ unsafe fn store_lanes<const W: usize, const BUF_LEN: usize>(
     }
 }
 
-/// 2-way parallel Keccak-f[1600] (24 rounds, 2-round unrolled to eliminate state copies).
+/// 2-way parallel Keccak-f\[1600\] (24 rounds, 2-round unrolled to eliminate state copies).
 #[target_feature(enable = "neon")]
 pub(crate) unsafe fn keccak_f1600_x2(state: &mut [uint64x2_t; 25]) {
     // SAFETY: NEON is enabled; all array indices are constants in 0..25.

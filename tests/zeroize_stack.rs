@@ -1,14 +1,16 @@
-//! Full-density dead-stack secret-residue regression tests (N-1, R3-1, R3-2, R3-5).
+//! Full-density dead-stack secret-residue regression tests (N-1, R3-1, R3-2, R3-5, PP-4).
 //!
 //! Paints a fresh thread's unused stack with a marker pattern, runs each keygen,
 //! import, PKCS#8 decode, signing, cloning, and key-encoding operation in a frame
 //! of its own (so the caller-side frame the library returns into is dead stack too
-//! and gets scanned), drops any returned key/encoding in place via
-//! `ptr::drop_in_place` on the binding the library wrote it to (never moving it),
-//! and scans the touched dead stack region via a tiny-frame pointer copy (avoiding
-//! large-frame stack probes that overwrite dead stack bytes on x86-64 Linux).
+//! and gets scanned), keeps all heap-held inputs and outputs in an `arg` owned
+//! outside `run_in_own_frame` (dropped only *after* `copy_dead_stack` so no
+//! allocator/`Drop` frame overwrites the top of the library callee's dead stack),
+//! drops returned keys/results lexically in place, and scans the touched dead
+//! stack region via a tiny-frame pointer copy (avoiding large-frame stack probes
+//! that overwrite dead stack bytes on x86-64 Linux).
 //!
-//! Searches for `xi`, `K`, `rho'`, `rho''`, **every** non-zero wiped 16-byte
+//! Searches for `xi`, `K`, `rho'`, `rho''`, `rnd`, **every** non-zero wiped 16-byte
 //! chunk of `ExpandedSigningKey` (`s1_hat`, `s2_hat`, `t0_hat`), and **every**
 //! non-zero 16-byte chunk of packed `to_expanded()[128..]`.
 //!
@@ -77,6 +79,63 @@ impl signature::rand_core::TryRng for FixedRng {
 
 #[cfg(feature = "rand_core")]
 impl signature::rand_core::TryCryptoRng for FixedRng {}
+
+/// Non-ZST error matching the layout overhead of `getrandom::Error` (`NonZeroU32`).
+#[cfg(feature = "rand_core")]
+#[derive(Debug)]
+struct DummyRngError(#[allow(dead_code)] u32);
+
+#[cfg(feature = "rand_core")]
+impl core::fmt::Display for DummyRngError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "dummy rng error {}", self.0)
+    }
+}
+
+#[cfg(feature = "rand_core")]
+impl core::error::Error for DummyRngError {}
+
+/// Deterministic fixed-byte RNG with a non-ZST error type for `try_generate_from_rng`.
+#[cfg(feature = "rand_core")]
+struct FallibleFixedRng {
+    bytes: [u8; 32],
+    pos: usize,
+}
+
+#[cfg(feature = "rand_core")]
+impl FallibleFixedRng {
+    fn new(bytes: [u8; 32]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+}
+
+#[cfg(feature = "rand_core")]
+impl signature::rand_core::TryRng for FallibleFixedRng {
+    type Error = DummyRngError;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        let mut buf = [0u8; 4];
+        self.try_fill_bytes(&mut buf)?;
+        Ok(u32::from_le_bytes(buf))
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        let mut buf = [0u8; 8];
+        self.try_fill_bytes(&mut buf)?;
+        Ok(u64::from_le_bytes(buf))
+    }
+
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
+        for b in dest.iter_mut() {
+            *b = self.bytes[self.pos % self.bytes.len()];
+            self.pos += 1;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "rand_core")]
+impl signature::rand_core::TryCryptoRng for FallibleFixedRng {}
 
 #[derive(Clone)]
 struct NeedleSet {
@@ -230,6 +289,7 @@ fn collect_secret_needles<P: MlDsaParams>(
     needles.push_named("xi", xi.as_slice().to_vec());
     needles.push_named("K", k.to_vec());
     needles.push_named("rho'", rhop.to_vec());
+    needles.push_named("rnd", rnd.as_slice().to_vec());
 
     let mut sk = ManuallyDrop::new(SigningKey::<P>::from_seed(xi));
     let vk = sk.verifying_key();
@@ -383,33 +443,21 @@ fn positive_control_canary_detected() {
 
 /// Runs `op` in a frame of its own, a little below the caller, so that the frame the
 /// library returns into is dead stack by the time the scanner runs. The padding keeps
-/// that frame clear of the scanner's own small frame. Operations must therefore keep
-/// secret inputs on the heap (boxed keys, `Arc<Seed>`): anything a closure holds by
-/// value would itself be found in this frame.
+/// that frame clear of the scanner's own small frame. Heap-held inputs and outputs
+/// live in `arg`, which is owned outside `run_in_own_frame` and dropped only *after*
+/// `copy_dead_stack` finishes — preventing `Drop`/allocator frames from overwriting
+/// the top of the library callee's dead stack before scanning.
 #[cfg(not(debug_assertions))]
 #[inline(never)]
-fn run_in_own_frame(op: impl FnOnce()) {
+fn run_in_own_frame<A>(arg: &mut A, op: impl FnOnce(&mut A)) {
     #[inline(never)]
-    fn inner(op: impl FnOnce()) {
-        op();
+    fn inner<A>(arg: &mut A, op: impl FnOnce(&mut A)) {
+        op(arg);
     }
     let mut pad = [0u8; 512];
     core::hint::black_box(&mut pad);
-    inner(op);
+    inner(arg, op);
     core::hint::black_box(&mut pad);
-}
-
-/// Runs the value's `Drop` wipe on the slot the library wrote it to, then forgets it.
-/// (`ManuallyDrop::new(f())` would first move the value, leaving an unwiped copy of the
-/// test's own making in the operation's frame.)
-macro_rules! wipe_in_place {
-    ($v:ident) => {{
-        core::hint::black_box(&$v);
-        // SAFETY: `$v` is dropped exactly once, in place, and only forgotten afterwards.
-        unsafe { ptr::drop_in_place(&mut $v) };
-        #[allow(forgetting_copy_types)]
-        core::mem::forget($v);
-    }};
 }
 
 /// A secret left in the operation's own frame (the library's caller) must be visible too.
@@ -423,12 +471,12 @@ fn positive_control_caller_frame_canary_detected() {
     ];
     let mut needles = NeedleSet::new();
     needles.push_named("canary", canary.to_vec());
-    let boxed = Box::new(canary);
     let mut failures = Vec::new();
     assert_no_residue(
         "positive control (canary in the operation's own frame)",
         Arc::new(needles),
-        move || {
+        Box::new(canary),
+        |boxed| {
             let mut local = [0u8; 64];
             for (i, dst) in local.iter_mut().enumerate() {
                 unsafe { ptr::write_volatile(dst, boxed[i % 32]) };
@@ -443,18 +491,60 @@ fn positive_control_caller_frame_canary_detected() {
     );
 }
 
+/// A secret left at the very top of an unpadded callee frame must not be clobbered
+/// before `copy_dead_stack` scans it (guards against teardown/allocator frames running
+/// inside `inner` after the library returns).
 #[cfg(not(debug_assertions))]
-fn assert_no_residue(
+#[test]
+fn positive_control_callee_top_canary_detected() {
+    #[inline(never)]
+    fn write_callee_canary(canary: &[u8; 32]) {
+        let mut local = [0u8; 64];
+        for (i, dst) in local.iter_mut().enumerate() {
+            unsafe { ptr::write_volatile(dst, canary[i % 32]) };
+        }
+        core::hint::black_box(&local);
+    }
+
+    let canary = [
+        0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6, 0x07, 0x18, 0x29, 0x3A, 0x4B, 0x5C, 0x6D, 0x7E, 0x8F,
+        0x90, 0x19, 0x28, 0x37, 0x46, 0x55, 0x64, 0x73, 0x82, 0x91, 0xA0, 0xBF, 0xCE, 0xDD, 0xEC,
+        0xFB, 0x0A,
+    ];
+    let mut needles = NeedleSet::new();
+    needles.push_named("canary", canary.to_vec());
+    let mut failures = Vec::new();
+    assert_no_residue(
+        "positive control (canary at top of unpadded callee frame)",
+        Arc::new(needles),
+        Box::new(canary),
+        |boxed| {
+            write_callee_canary(boxed);
+        },
+        &mut failures,
+    );
+    assert!(
+        !failures.is_empty(),
+        "positive control failed: a canary at the top of an unpadded callee frame was not detected"
+    );
+}
+
+#[cfg(not(debug_assertions))]
+fn assert_no_residue<A: Send + 'static>(
     op_name: &str,
     needles: Arc<NeedleSet>,
-    op: impl FnOnce() + Send + 'static,
+    mut arg: A,
+    op: impl FnOnce(&mut A) + Send + 'static,
     failures: &mut Vec<String>,
 ) {
     let hits = run_on_fresh_thread(move || {
         let mut snapshot = vec![0u8; STACK_PROBE_BYTES];
         let base = paint_stack();
-        run_in_own_frame(op);
+        run_in_own_frame(&mut arg, op);
         let len = copy_dead_stack(base, &mut snapshot);
+        // Drop heap-held inputs/outputs only AFTER scanning the dead stack, so
+        // allocator/Drop frames never overwrite the top of the library callee's dead stack.
+        drop(arg);
         scan_region(&snapshot[..len], &needles)
     });
     if !hits.is_empty() {
@@ -466,14 +556,18 @@ fn assert_no_residue(
 }
 
 #[cfg(debug_assertions)]
-fn assert_no_residue(
+fn assert_no_residue<A: Send + 'static>(
     _op_name: &str,
     _needles: Arc<NeedleSet>,
-    op: impl FnOnce() + Send + 'static,
+    mut arg: A,
+    op: impl FnOnce(&mut A) + Send + 'static,
     _failures: &mut Vec<String>,
 ) {
     // Still execute every path in debug builds to verify no panics/UB.
-    run_on_fresh_thread(op);
+    run_on_fresh_thread(move || {
+        op(&mut arg);
+        drop(arg);
+    });
 }
 
 macro_rules! residue_suite {
@@ -489,13 +583,20 @@ macro_rules! residue_suite {
                     0x83, 0x27, 0x95, 0x02, 0x88, 0x41, 0x97, 0x16, 0x93, 0x99, 0x37, 0x51, 0x05,
                     0x82, 0x09, 0x74, 0x94, 0x45, 0x92,
                 ]);
+                #[cfg(feature = "rand_core")]
                 let xi_bytes: [u8; 32] = xi.into();
-                // Closures get the seed through this handle, never by value.
+                // Closures receive secrets through `arg`, never by value.
                 let xi_heap = Arc::new(xi);
                 let msg = b"zeroize stack residue test message";
                 let ctx = b"audit-r3";
-                let rnd = B32::from([0x7Cu8; 32]);
+                let rnd = B32::from([
+                    0x7C, 0x13, 0x5A, 0x9E, 0x24, 0x68, 0xAC, 0xF0, 0x11, 0x33, 0x55, 0x77, 0x99,
+                    0xBB, 0xDD, 0xEE, 0x42, 0x84, 0xC6, 0x08, 0x2B, 0x6D, 0xAF, 0xE1, 0x35, 0x79,
+                    0xBD, 0xF1, 0x0E, 0x4C, 0x8A, 0xC8,
+                ]);
+                #[cfg(feature = "rand_core")]
                 let rnd_bytes: [u8; 32] = rnd.into();
+                let rnd_heap = Arc::new(rnd);
 
                 let needles = Arc::new(collect_secret_needles::<$params>(&xi, msg, ctx, &rnd));
                 let mut failures = Vec::new();
@@ -508,91 +609,103 @@ macro_rules! residue_suite {
                 bad_exp_enc.as_mut_slice()[128] = 0xFF;
 
                 // 1. SigningKey::from_seed
-                let xi_h = Arc::clone(&xi_heap);
                 assert_no_residue(
                     concat!($label, "::SigningKey::from_seed"),
                     Arc::clone(&needles),
-                    move || {
-                        let mut sk = SigningKey::<$params>::from_seed(&xi_h);
-                        wipe_in_place!(sk);
+                    Arc::clone(&xi_heap),
+                    move |xi_h| {
+                        let sk = SigningKey::<$params>::from_seed(xi_h);
+                        core::hint::black_box(&sk);
                     },
                     &mut failures,
                 );
 
                 // 2. ExpandedSigningKey::from_seed
-                let xi_h = Arc::clone(&xi_heap);
                 assert_no_residue(
                     concat!($label, "::ExpandedSigningKey::from_seed"),
                     Arc::clone(&needles),
-                    move || {
-                        let mut esk = ExpandedSigningKey::<$params>::from_seed(&xi_h);
-                        wipe_in_place!(esk);
+                    Arc::clone(&xi_heap),
+                    move |xi_h| {
+                        let esk = ExpandedSigningKey::<$params>::from_seed(xi_h);
+                        core::hint::black_box(&esk);
                     },
                     &mut failures,
                 );
 
-                // 3. SigningKey::try_generate_from_rng
+                // 3. SigningKey::try_generate_from_rng (ZST Error = Infallible)
                 #[cfg(feature = "rand_core")]
                 {
-                    let mut rng = Box::new(FixedRng::new(xi_bytes));
                     assert_no_residue(
                         concat!($label, "::SigningKey::try_generate_from_rng"),
                         Arc::clone(&needles),
-                        move || {
+                        Box::new(FixedRng::new(xi_bytes)),
+                        move |rng| {
                             use fast_ml_dsa::Generate;
-                            let mut res = SigningKey::<$params>::try_generate_from_rng(&mut *rng);
+                            let res = SigningKey::<$params>::try_generate_from_rng(&mut **rng);
                             assert!(res.is_ok());
-                            wipe_in_place!(res);
+                            core::hint::black_box(&res);
+                        },
+                        &mut failures,
+                    );
+
+                    // 3b. SigningKey::try_generate_from_rng (non-ZST Error matching getrandom::Error)
+                    assert_no_residue(
+                        concat!($label, "::SigningKey::try_generate_from_rng(non-ZST Err)"),
+                        Arc::clone(&needles),
+                        Box::new(FallibleFixedRng::new(xi_bytes)),
+                        move |rng| {
+                            use fast_ml_dsa::Generate;
+                            let res = SigningKey::<$params>::try_generate_from_rng(&mut **rng);
+                            assert!(res.is_ok());
+                            core::hint::black_box(&res);
                         },
                         &mut failures,
                     );
                 }
-                #[cfg(not(feature = "rand_core"))]
-                let _ = xi_bytes;
 
                 // 4. ExpandedSigningKey::try_from_expanded (valid)
-                let enc = exp_enc.clone();
                 assert_no_residue(
                     concat!($label, "::try_from_expanded(Ok)"),
                     Arc::clone(&needles),
-                    move || {
-                        let mut res = ExpandedSigningKey::<$params>::try_from_expanded(&enc);
+                    exp_enc.clone(),
+                    move |enc| {
+                        let res = ExpandedSigningKey::<$params>::try_from_expanded(enc);
                         assert!(res.is_ok());
-                        wipe_in_place!(res);
+                        core::hint::black_box(&res);
                     },
                     &mut failures,
                 );
 
                 // 5. ExpandedSigningKey::try_from_expanded (malformed Err)
-                let bad = bad_exp_enc;
                 assert_no_residue(
                     concat!($label, "::try_from_expanded(Err)"),
                     Arc::clone(&needles),
-                    move || {
-                        assert!(ExpandedSigningKey::<$params>::try_from_expanded(&bad).is_err());
+                    bad_exp_enc,
+                    move |bad| {
+                        assert!(ExpandedSigningKey::<$params>::try_from_expanded(bad).is_err());
                     },
                     &mut failures,
                 );
 
                 // 6. ExpandedSigningKey::from_expanded
-                let enc = exp_enc;
                 assert_no_residue(
                     concat!($label, "::from_expanded"),
                     Arc::clone(&needles),
-                    move || {
-                        let mut esk = ExpandedSigningKey::<$params>::from_expanded(&enc);
-                        wipe_in_place!(esk);
+                    exp_enc,
+                    move |enc| {
+                        let esk = ExpandedSigningKey::<$params>::from_expanded(enc);
+                        core::hint::black_box(&esk);
                     },
                     &mut failures,
                 );
 
                 // 7. SigningKey::generate_keypair_encoded
-                let xi_h = Arc::clone(&xi_heap);
                 assert_no_residue(
                     concat!($label, "::generate_keypair_encoded"),
                     Arc::clone(&needles),
-                    move || {
-                        let mut pair = SigningKey::<$params>::generate_keypair_encoded(&xi_h);
+                    Arc::clone(&xi_heap),
+                    move |xi_h| {
+                        let mut pair = SigningKey::<$params>::generate_keypair_encoded(xi_h);
                         core::hint::black_box(&pair);
                         pair.1.as_mut_slice().zeroize();
                     },
@@ -600,44 +713,42 @@ macro_rules! residue_suite {
                 );
 
                 // 8. SigningKey::generate_keypair_encoded_into
-                let xi_h = Arc::clone(&xi_heap);
                 assert_no_residue(
                     concat!($label, "::generate_keypair_encoded_into"),
                     Arc::clone(&needles),
-                    move || {
-                        let mut pk = Box::new(EncodedVerifyingKey::<$params>::default());
-                        let mut sk_bytes = Box::new(ExpandedSigningKeyBytes::<$params>::default());
-                        SigningKey::<$params>::generate_keypair_encoded_into(
-                            &xi_h,
-                            &mut pk,
-                            &mut sk_bytes,
-                        );
-                        core::hint::black_box(&*pk);
-                        core::hint::black_box(&*sk_bytes);
+                    (
+                        Arc::clone(&xi_heap),
+                        Box::new(EncodedVerifyingKey::<$params>::default()),
+                        Box::new(ExpandedSigningKeyBytes::<$params>::default()),
+                    ),
+                    move |(xi_h, pk, sk_bytes)| {
+                        SigningKey::<$params>::generate_keypair_encoded_into(xi_h, pk, sk_bytes);
+                        core::hint::black_box(&**pk);
+                        core::hint::black_box(&**sk_bytes);
                         sk_bytes.as_mut_slice().zeroize();
                     },
                     &mut failures,
                 );
 
                 // 9. SigningKey::sign_from_seed
-                let xi_h = Arc::clone(&xi_heap);
                 assert_no_residue(
                     concat!($label, "::sign_from_seed"),
                     Arc::clone(&needles),
-                    move || {
+                    (Arc::clone(&xi_heap), Arc::clone(&rnd_heap)),
+                    move |(xi_h, rnd_h)| {
                         let sig =
-                            SigningKey::<$params>::sign_from_seed(&xi_h, msg, ctx, &rnd).unwrap();
+                            SigningKey::<$params>::sign_from_seed(xi_h, msg, ctx, rnd_h).unwrap();
                         core::hint::black_box(&sig);
                     },
                     &mut failures,
                 );
 
                 // 10. ExpandedSigningKey::to_expanded
-                let esk_box = Box::new(sk_main.expanded_key().clone());
                 assert_no_residue(
                     concat!($label, "::to_expanded"),
                     Arc::clone(&needles),
-                    move || {
+                    Box::new(sk_main.expanded_key().clone()),
+                    move |esk_box| {
                         let mut out = esk_box.to_expanded();
                         core::hint::black_box(&out);
                         out.as_mut_slice().zeroize();
@@ -646,25 +757,27 @@ macro_rules! residue_suite {
                 );
 
                 // 11. ExpandedSigningKey::to_expanded_into
-                let esk_box = Box::new(sk_main.expanded_key().clone());
                 assert_no_residue(
                     concat!($label, "::to_expanded_into"),
                     Arc::clone(&needles),
-                    move || {
-                        let mut out = Box::new(ExpandedSigningKeyBytes::<$params>::default());
-                        esk_box.to_expanded_into(&mut out);
-                        core::hint::black_box(&*out);
+                    (
+                        Box::new(sk_main.expanded_key().clone()),
+                        Box::new(ExpandedSigningKeyBytes::<$params>::default()),
+                    ),
+                    move |(esk_box, out)| {
+                        esk_box.to_expanded_into(out);
+                        core::hint::black_box(&**out);
                         out.as_mut_slice().zeroize();
                     },
                     &mut failures,
                 );
 
                 // 12. sign_deterministic
-                let esk_box = Box::new(sk_main.expanded_key().clone());
                 assert_no_residue(
                     concat!($label, "::sign_deterministic"),
                     Arc::clone(&needles),
-                    move || {
+                    Box::new(sk_main.expanded_key().clone()),
+                    move |esk_box| {
                         let sig = esk_box.sign_deterministic(msg, ctx).unwrap();
                         core::hint::black_box(&sig);
                     },
@@ -672,12 +785,12 @@ macro_rules! residue_suite {
                 );
 
                 // 13. sign_internal
-                let esk_box = Box::new(sk_main.expanded_key().clone());
                 assert_no_residue(
                     concat!($label, "::sign_internal"),
                     Arc::clone(&needles),
-                    move || {
-                        let sig = esk_box.sign_internal(&[msg], &rnd);
+                    (Box::new(sk_main.expanded_key().clone()), rnd_heap),
+                    move |(esk_box, rnd_h)| {
+                        let sig = esk_box.sign_internal(&[msg], rnd_h);
                         core::hint::black_box(&sig);
                     },
                     &mut failures,
@@ -685,28 +798,26 @@ macro_rules! residue_suite {
 
                 // 14. sign_randomized
                 #[cfg(feature = "rand_core")]
-                {
-                    let esk_box = Box::new(sk_main.expanded_key().clone());
-                    assert_no_residue(
-                        concat!($label, "::sign_randomized"),
-                        Arc::clone(&needles),
-                        move || {
-                            let mut rng = FixedRng::new(rnd_bytes);
-                            let sig = esk_box.sign_randomized(msg, ctx, &mut rng).unwrap();
-                            core::hint::black_box(&sig);
-                        },
-                        &mut failures,
-                    );
-                }
-                #[cfg(not(feature = "rand_core"))]
-                let _ = rnd_bytes;
+                assert_no_residue(
+                    concat!($label, "::sign_randomized"),
+                    Arc::clone(&needles),
+                    (
+                        Box::new(sk_main.expanded_key().clone()),
+                        Box::new(FixedRng::new(rnd_bytes)),
+                    ),
+                    move |(esk_box, rng)| {
+                        let sig = esk_box.sign_randomized(msg, ctx, &mut **rng).unwrap();
+                        core::hint::black_box(&sig);
+                    },
+                    &mut failures,
+                );
 
                 // 15. ExpandedSigningKey::verifying_key
-                let esk_box = Box::new(sk_main.expanded_key().clone());
                 assert_no_residue(
                     concat!($label, "::ExpandedSigningKey::verifying_key"),
                     Arc::clone(&needles),
-                    move || {
+                    Box::new(sk_main.expanded_key().clone()),
+                    move |esk_box| {
                         let vk = esk_box.verifying_key();
                         core::hint::black_box(&vk);
                     },
@@ -714,25 +825,25 @@ macro_rules! residue_suite {
                 );
 
                 // 16. SigningKey::clone
-                let sk_box = Box::new((*sk_main).clone());
                 assert_no_residue(
                     concat!($label, "::SigningKey::clone"),
                     Arc::clone(&needles),
-                    move || {
-                        let mut cloned = (*sk_box).clone();
-                        wipe_in_place!(cloned);
+                    Box::new((*sk_main).clone()),
+                    move |sk_box| {
+                        let cloned = (**sk_box).clone();
+                        core::hint::black_box(&cloned);
                     },
                     &mut failures,
                 );
 
                 // 17. ExpandedSigningKey::clone
-                let esk_box = Box::new(sk_main.expanded_key().clone());
                 assert_no_residue(
                     concat!($label, "::ExpandedSigningKey::clone"),
                     Arc::clone(&needles),
-                    move || {
-                        let mut cloned = (*esk_box).clone();
-                        wipe_in_place!(cloned);
+                    Box::new(sk_main.expanded_key().clone()),
+                    move |esk_box| {
+                        let cloned = (**esk_box).clone();
+                        core::hint::black_box(&cloned);
                     },
                     &mut failures,
                 );
@@ -744,37 +855,37 @@ macro_rules! residue_suite {
                     let der = sk_main.to_pkcs8_der().expect("to_pkcs8_der");
                     let der_bytes = der.as_bytes().to_vec();
 
-                    let db = der_bytes.clone();
                     assert_no_residue(
                         concat!($label, "::SigningKey::from_pkcs8_der"),
                         Arc::clone(&needles),
-                        move || {
-                            let mut res = SigningKey::<$params>::from_pkcs8_der(&db);
+                        der_bytes.clone(),
+                        move |db| {
+                            let res = SigningKey::<$params>::from_pkcs8_der(db);
                             assert!(res.is_ok());
-                            wipe_in_place!(res);
+                            core::hint::black_box(&res);
                         },
                         &mut failures,
                     );
 
-                    let db = der_bytes;
                     assert_no_residue(
                         concat!($label, "::ExpandedSigningKey::from_pkcs8_der"),
                         Arc::clone(&needles),
-                        move || {
-                            let mut res = ExpandedSigningKey::<$params>::from_pkcs8_der(&db);
+                        der_bytes,
+                        move |db| {
+                            let res = ExpandedSigningKey::<$params>::from_pkcs8_der(db);
                             assert!(res.is_ok());
-                            wipe_in_place!(res);
+                            core::hint::black_box(&res);
                         },
                         &mut failures,
                     );
                 }
 
                 // 20. to_seed
-                let sk_box = Box::new((*sk_main).clone());
                 assert_no_residue(
                     concat!($label, "::to_seed"),
                     Arc::clone(&needles),
-                    move || {
+                    Box::new((*sk_main).clone()),
+                    move |sk_box| {
                         let mut s = sk_box.to_seed();
                         core::hint::black_box(&s);
                         s.as_mut_slice().zeroize();
@@ -786,13 +897,13 @@ macro_rules! residue_suite {
                 #[cfg(all(feature = "pkcs8", feature = "alloc"))]
                 {
                     use pkcs8::EncodePrivateKey;
-                    let sk_box = sk_main;
                     assert_no_residue(
                         concat!($label, "::to_pkcs8_der"),
                         needles,
-                        move || {
-                            let doc = sk_box.to_pkcs8_der().expect("to_pkcs8_der");
-                            core::hint::black_box(&doc);
+                        (sk_main, None::<pkcs8::SecretDocument>),
+                        move |(sk_box, out_doc)| {
+                            *out_doc = Some(sk_box.to_pkcs8_der().expect("to_pkcs8_der"));
+                            core::hint::black_box(out_doc.as_ref());
                         },
                         &mut failures,
                     );

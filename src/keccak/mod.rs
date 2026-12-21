@@ -1,4 +1,4 @@
-//! Keccak-f[1600] / SHAKE128 / SHAKE256 dispatch (AVX-512 x8, AVX2 x4, NEON x2, scalar x1).
+//! Keccak-f\[1600\] / SHAKE128 / SHAKE256 dispatch (AVX-512 x8, AVX2 x4, NEON x2, scalar x1).
 
 pub(crate) mod scalar;
 

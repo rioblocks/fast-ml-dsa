@@ -1,4 +1,4 @@
-//! x86_64 AVX2 4-way batched Keccak-f[1600] (`SHAKE128` / `SHAKE256`).
+//! x86_64 AVX2 4-way batched Keccak-f\[1600\] (`SHAKE128` / `SHAKE256`).
 
 use core::arch::x86_64::*;
 
@@ -100,7 +100,7 @@ unsafe fn store_word_x4<const BUF_LEN: usize>(
     }
 }
 
-/// 4-way parallel Keccak-f[1600] permutation on 4 independent 25-lane states transposed
+/// 4-way parallel Keccak-f\[1600\] permutation on 4 independent 25-lane states transposed
 /// into `[__m256i; 25]`.
 #[target_feature(enable = "avx2")]
 pub(crate) unsafe fn keccak_f1600_x4(state: &mut [__m256i; 25]) {
