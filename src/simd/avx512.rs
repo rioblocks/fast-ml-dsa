@@ -1,19 +1,215 @@
 //! x86_64 AVX-512 16-lane SIMD kernels matching `scalar` and `avx2` bit-for-bit.
 //!
 //! All 256 polynomial coefficients reside in 16 ZMM registers across all 8 NTT/InvNTT
-//! layers. Rejection sampling uses `vpcompressd` (`_mm512_mask_compressstoreu_epi32`),
+//! layers, using static 64-byte-aligned `.rodata` twiddle tables with zero stack arrays.
+//! Rejection sampling uses `vpcompressd` (`_mm512_mask_compressstoreu_epi32`),
 //! hints use `__mmask16` bit-scanning, and `chknorm` uses constant-time mask reduction.
 
-#![allow(clippy::undocumented_unsafe_blocks)]
-
 use core::arch::x86_64::*;
+
+#[cfg(feature = "zeroize")]
+use zeroize::Zeroize;
 
 use crate::poly::{
     F_MONT, F_MONT_QINV, F_STD, F_STD_QINV, GAMMA2_32, GAMMA2_88, Poly, Q, QINV, ZETAS, ZETAS_QINV,
 };
 
+/// 64-byte-aligned table of `N` ZMM vectors (`[i32; 16]`) stored in `.rodata`.
+#[repr(C, align(64))]
+struct ZmmTable<const N: usize>([[i32; 16]; N]);
+
+const fn make_ntt_l8(src: &[i32; 256]) -> ZmmTable<8> {
+    let mut out = [[0i32; 16]; 8];
+    let mut i = 0;
+    while i < 8 {
+        let z0 = src[16 + 2 * i];
+        let z1 = src[17 + 2 * i];
+        out[i] = [
+            z0, z0, z0, z0, z0, z0, z0, z0, z1, z1, z1, z1, z1, z1, z1, z1,
+        ];
+        i += 1;
+    }
+    ZmmTable(out)
+}
+
+const fn make_ntt_l4(src: &[i32; 256]) -> ZmmTable<8> {
+    let mut out = [[0i32; 16]; 8];
+    let mut i = 0;
+    while i < 8 {
+        let b = 32 + 4 * i;
+        out[i] = [
+            src[b], src[b], src[b], src[b], src[b + 1], src[b + 1], src[b + 1], src[b + 1],
+            src[b + 2], src[b + 2], src[b + 2], src[b + 2], src[b + 3], src[b + 3], src[b + 3],
+            src[b + 3],
+        ];
+        i += 1;
+    }
+    ZmmTable(out)
+}
+
+const fn make_ntt_l2(src: &[i32; 256]) -> ZmmTable<8> {
+    let mut out = [[0i32; 16]; 8];
+    let mut i = 0;
+    while i < 8 {
+        let b = 64 + 8 * i;
+        out[i] = [
+            src[b], src[b], src[b + 4], src[b + 4], src[b + 1], src[b + 1], src[b + 5], src[b + 5],
+            src[b + 2], src[b + 2], src[b + 6], src[b + 6], src[b + 3], src[b + 3], src[b + 7],
+            src[b + 7],
+        ];
+        i += 1;
+    }
+    ZmmTable(out)
+}
+
+const fn make_ntt_l1(src: &[i32; 256]) -> ZmmTable<8> {
+    let mut out = [[0i32; 16]; 8];
+    let mut i = 0;
+    while i < 8 {
+        let b = 128 + 16 * i;
+        out[i] = [
+            src[b],
+            src[b + 1],
+            src[b + 8],
+            src[b + 9],
+            src[b + 2],
+            src[b + 3],
+            src[b + 10],
+            src[b + 11],
+            src[b + 4],
+            src[b + 5],
+            src[b + 12],
+            src[b + 13],
+            src[b + 6],
+            src[b + 7],
+            src[b + 14],
+            src[b + 15],
+        ];
+        i += 1;
+    }
+    ZmmTable(out)
+}
+
+const fn make_inv_l1(src: &[i32; 256]) -> ZmmTable<8> {
+    let mut out = [[0i32; 16]; 8];
+    let mut i = 0;
+    while i < 8 {
+        let b = 256 - 16 * i;
+        out[i] = [
+            src[b - 1],
+            src[b - 2],
+            src[b - 9],
+            src[b - 10],
+            src[b - 3],
+            src[b - 4],
+            src[b - 11],
+            src[b - 12],
+            src[b - 5],
+            src[b - 6],
+            src[b - 13],
+            src[b - 14],
+            src[b - 7],
+            src[b - 8],
+            src[b - 15],
+            src[b - 16],
+        ];
+        i += 1;
+    }
+    ZmmTable(out)
+}
+
+const fn make_inv_l2(src: &[i32; 256]) -> ZmmTable<8> {
+    let mut out = [[0i32; 16]; 8];
+    let mut i = 0;
+    while i < 8 {
+        let b = 128 - 8 * i;
+        out[i] = [
+            src[b - 1], src[b - 1], src[b - 5], src[b - 5], src[b - 2], src[b - 2], src[b - 6],
+            src[b - 6], src[b - 3], src[b - 3], src[b - 7], src[b - 7], src[b - 4], src[b - 4],
+            src[b - 8], src[b - 8],
+        ];
+        i += 1;
+    }
+    ZmmTable(out)
+}
+
+const fn make_inv_l4(src: &[i32; 256]) -> ZmmTable<8> {
+    let mut out = [[0i32; 16]; 8];
+    let mut i = 0;
+    while i < 8 {
+        let b = 64 - 4 * i;
+        out[i] = [
+            src[b - 1], src[b - 1], src[b - 1], src[b - 1], src[b - 2], src[b - 2], src[b - 2],
+            src[b - 2], src[b - 3], src[b - 3], src[b - 3], src[b - 3], src[b - 4], src[b - 4],
+            src[b - 4], src[b - 4],
+        ];
+        i += 1;
+    }
+    ZmmTable(out)
+}
+
+const fn make_inv_l8(src: &[i32; 256]) -> ZmmTable<8> {
+    let mut out = [[0i32; 16]; 8];
+    let mut i = 0;
+    while i < 8 {
+        let b = 32 - 2 * i;
+        let z0 = src[b - 1];
+        let z1 = src[b - 2];
+        out[i] = [
+            z0, z0, z0, z0, z0, z0, z0, z0, z1, z1, z1, z1, z1, z1, z1, z1,
+        ];
+        i += 1;
+    }
+    ZmmTable(out)
+}
+
+static NTT_L8_Z: ZmmTable<8> = make_ntt_l8(&ZETAS);
+static NTT_L8_ZQ: ZmmTable<8> = make_ntt_l8(&ZETAS_QINV);
+static NTT_L4_Z: ZmmTable<8> = make_ntt_l4(&ZETAS);
+static NTT_L4_ZQ: ZmmTable<8> = make_ntt_l4(&ZETAS_QINV);
+static NTT_L2_Z: ZmmTable<8> = make_ntt_l2(&ZETAS);
+static NTT_L2_ZQ: ZmmTable<8> = make_ntt_l2(&ZETAS_QINV);
+static NTT_L1_Z: ZmmTable<8> = make_ntt_l1(&ZETAS);
+static NTT_L1_ZQ: ZmmTable<8> = make_ntt_l1(&ZETAS_QINV);
+
+static INV_L1_Z: ZmmTable<8> = make_inv_l1(&ZETAS);
+static INV_L1_ZQ: ZmmTable<8> = make_inv_l1(&ZETAS_QINV);
+static INV_L2_Z: ZmmTable<8> = make_inv_l2(&ZETAS);
+static INV_L2_ZQ: ZmmTable<8> = make_inv_l2(&ZETAS_QINV);
+static INV_L4_Z: ZmmTable<8> = make_inv_l4(&ZETAS);
+static INV_L4_ZQ: ZmmTable<8> = make_inv_l4(&ZETAS_QINV);
+static INV_L8_Z: ZmmTable<8> = make_inv_l8(&ZETAS);
+static INV_L8_ZQ: ZmmTable<8> = make_inv_l8(&ZETAS_QINV);
+
+#[inline(always)]
+unsafe fn load_zmm(row: &[i32; 16]) -> __m512i {
+    // SAFETY: Caller ensures AVX-512F and `row` comes from a 64-byte-aligned `ZmmTable`.
+    unsafe { _mm512_load_si512(row.as_ptr().cast()) }
+}
+
+/// Seiler Montgomery multiply where `b` has identical even/odd 32-bit lanes (`len >= 2` or broadcast).
+#[inline(always)]
+unsafe fn fqmul_vec_dup(a: __m512i, b: __m512i, b_qinv: __m512i, q: __m512i) -> __m512i {
+    // SAFETY: Caller guarantees AVX-512F/VL/DQ/BW.
+    // Because `a*b ≡ t*q (mod 2^32)`, the low 32 bits of `ab_odd` and `tq_odd` cancel with zero
+    // borrow into bit 32, so masked 32-bit subtraction extracts the exact odd-lane high words.
+    unsafe {
+        let t = _mm512_mullo_epi32(a, b_qinv);
+        let ab_even = _mm512_mul_epi32(a, b);
+        let tq_even = _mm512_mul_epi32(t, q);
+        let a_odd = _mm512_srli_epi64::<32>(a);
+        let t_odd = _mm512_srli_epi64::<32>(t);
+        let ab_odd = _mm512_mul_epi32(a_odd, b);
+        let tq_odd = _mm512_mul_epi32(t_odd, q);
+        let r_even = _mm512_srli_epi64::<32>(_mm512_sub_epi64(ab_even, tq_even));
+        _mm512_mask_sub_epi32(r_even, 0xAAAA, ab_odd, tq_odd)
+    }
+}
+
+/// Seiler Montgomery multiply for arbitrary per-lane `b` (used in layer `len = 1`).
 #[inline(always)]
 unsafe fn fqmul_vec(a: __m512i, b: __m512i, b_qinv: __m512i, q: __m512i) -> __m512i {
+    // SAFETY: Caller guarantees AVX-512F/VL/DQ/BW; same zero-borrow odd-lane property as `fqmul_vec_dup`.
     unsafe {
         let t = _mm512_mullo_epi32(a, b_qinv);
         let ab_even = _mm512_mul_epi32(a, b);
@@ -24,24 +220,25 @@ unsafe fn fqmul_vec(a: __m512i, b: __m512i, b_qinv: __m512i, q: __m512i) -> __m5
         let ab_odd = _mm512_mul_epi32(a_odd, b_odd);
         let tq_odd = _mm512_mul_epi32(t_odd, q);
         let r_even = _mm512_srli_epi64::<32>(_mm512_sub_epi64(ab_even, tq_even));
-        let r_odd = _mm512_sub_epi64(ab_odd, tq_odd);
-        _mm512_mask_blend_epi32(0xAAAA, r_even, r_odd)
+        _mm512_mask_sub_epi32(r_even, 0xAAAA, ab_odd, tq_odd)
     }
 }
 
 #[inline(always)]
 unsafe fn mont_reduce_pair(even: __m512i, odd: __m512i, q: __m512i, qinv: __m512i) -> __m512i {
+    // SAFETY: Caller guarantees AVX-512F/VL/DQ/BW.
+    // `t*q ≡ input (mod 2^32)`, so low 32 bits cancel with zero borrow in both even and odd lanes.
     unsafe {
         let t_even = _mm512_mul_epi32(even, qinv);
         let t_odd = _mm512_mul_epi32(odd, qinv);
         let r_even = _mm512_srli_epi64::<32>(_mm512_sub_epi64(even, _mm512_mul_epi32(t_even, q)));
-        let r_odd = _mm512_sub_epi64(odd, _mm512_mul_epi32(t_odd, q));
-        _mm512_mask_blend_epi32(0xAAAA, r_even, r_odd)
+        _mm512_mask_sub_epi32(r_even, 0xAAAA, odd, _mm512_mul_epi32(t_odd, q))
     }
 }
 
 #[inline(always)]
 unsafe fn reduce32_vec(a: __m512i, q: __m512i, c_round: __m512i) -> __m512i {
+    // SAFETY: Caller guarantees AVX-512F.
     unsafe {
         let t = _mm512_srai_epi32::<23>(_mm512_add_epi32(a, c_round));
         _mm512_sub_epi32(a, _mm512_mullo_epi32(t, q))
@@ -50,6 +247,7 @@ unsafe fn reduce32_vec(a: __m512i, q: __m512i, c_round: __m512i) -> __m512i {
 
 #[inline(always)]
 unsafe fn caddq_vec(a: __m512i, q: __m512i) -> __m512i {
+    // SAFETY: Caller guarantees AVX-512F.
     unsafe {
         let neg = _mm512_cmplt_epi32_mask(a, _mm512_setzero_si512());
         _mm512_mask_add_epi32(a, neg, a, q)
@@ -57,313 +255,455 @@ unsafe fn caddq_vec(a: __m512i, q: __m512i) -> __m512i {
 }
 
 /// Forward NTT (FIPS 204 Algorithm 41), all 256 coefficients resident in 16 ZMM registers.
+///
+/// # Safety
+/// Caller must ensure CPU supports `avx512f`, `avx512vl`, `avx512dq`, and `avx512bw`.
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw")]
 pub(crate) unsafe fn ntt_avx512(p: &mut Poly) {
+    // SAFETY: `Poly` is `#[repr(C, align(64))] [i32; 256]`, so all 16 aligned 64-byte loads/stores
+    // stay strictly in bounds. All ZMM twiddle tables are `#[repr(C, align(64))]` in `.rodata`.
     unsafe {
         let q = _mm512_set1_epi32(Q);
         let ptr = p.0.as_mut_ptr();
-        let mut v = [_mm512_setzero_si512(); 16];
-        for i in 0..16 {
-            v[i] = _mm512_load_si512(ptr.add(i * 16).cast());
+        let mut v0 = _mm512_load_si512(ptr.cast());
+        let mut v1 = _mm512_load_si512(ptr.add(16).cast());
+        let mut v2 = _mm512_load_si512(ptr.add(32).cast());
+        let mut v3 = _mm512_load_si512(ptr.add(48).cast());
+        let mut v4 = _mm512_load_si512(ptr.add(64).cast());
+        let mut v5 = _mm512_load_si512(ptr.add(80).cast());
+        let mut v6 = _mm512_load_si512(ptr.add(96).cast());
+        let mut v7 = _mm512_load_si512(ptr.add(112).cast());
+        let mut v8 = _mm512_load_si512(ptr.add(128).cast());
+        let mut v9 = _mm512_load_si512(ptr.add(144).cast());
+        let mut v10 = _mm512_load_si512(ptr.add(160).cast());
+        let mut v11 = _mm512_load_si512(ptr.add(176).cast());
+        let mut v12 = _mm512_load_si512(ptr.add(192).cast());
+        let mut v13 = _mm512_load_si512(ptr.add(208).cast());
+        let mut v14 = _mm512_load_si512(ptr.add(224).cast());
+        let mut v15 = _mm512_load_si512(ptr.add(240).cast());
+
+        macro_rules! ct_bf {
+            ($a:ident, $b:ident, $z:expr, $zq:expr) => {{
+                let t = fqmul_vec_dup($b, $z, $zq, q);
+                $b = _mm512_sub_epi32($a, t);
+                $a = _mm512_add_epi32($a, t);
+            }};
+        }
+        macro_rules! pair_l8 {
+            ($a:ident, $b:ident, $i:expr) => {{
+                let a = _mm512_shuffle_i64x2::<0x44>($a, $b);
+                let b = _mm512_shuffle_i64x2::<0xEE>($a, $b);
+                let z = load_zmm(&NTT_L8_Z.0[$i]);
+                let zq = load_zmm(&NTT_L8_ZQ.0[$i]);
+                let t = fqmul_vec_dup(b, z, zq, q);
+                let a2 = _mm512_add_epi32(a, t);
+                let b2 = _mm512_sub_epi32(a, t);
+                $a = _mm512_shuffle_i64x2::<0x44>(a2, b2);
+                $b = _mm512_shuffle_i64x2::<0xEE>(a2, b2);
+            }};
+        }
+        macro_rules! pair_l4 {
+            ($a:ident, $b:ident, $i:expr) => {{
+                let a = _mm512_shuffle_i32x4::<0x88>($a, $b);
+                let b = _mm512_shuffle_i32x4::<0xDD>($a, $b);
+                let z = load_zmm(&NTT_L4_Z.0[$i]);
+                let zq = load_zmm(&NTT_L4_ZQ.0[$i]);
+                let t = fqmul_vec_dup(b, z, zq, q);
+                let a2 = _mm512_add_epi32(a, t);
+                let b2 = _mm512_sub_epi32(a, t);
+                let t0 = _mm512_shuffle_i32x4::<0x44>(a2, b2);
+                let t1 = _mm512_shuffle_i32x4::<0xEE>(a2, b2);
+                $a = _mm512_shuffle_i64x2::<0xD8>(t0, t0);
+                $b = _mm512_shuffle_i64x2::<0xD8>(t1, t1);
+            }};
+        }
+        macro_rules! pair_l2 {
+            ($a:ident, $b:ident, $i:expr) => {{
+                let a = _mm512_unpacklo_epi64($a, $b);
+                let b = _mm512_unpackhi_epi64($a, $b);
+                let z = load_zmm(&NTT_L2_Z.0[$i]);
+                let zq = load_zmm(&NTT_L2_ZQ.0[$i]);
+                let t = fqmul_vec_dup(b, z, zq, q);
+                let a2 = _mm512_add_epi32(a, t);
+                let b2 = _mm512_sub_epi32(a, t);
+                $a = _mm512_unpacklo_epi64(a2, b2);
+                $b = _mm512_unpackhi_epi64(a2, b2);
+            }};
+        }
+        macro_rules! pair_l1 {
+            ($a:ident, $b:ident, $i:expr) => {{
+                let a = _mm512_castps_si512(_mm512_shuffle_ps::<0x88>(
+                    _mm512_castsi512_ps($a),
+                    _mm512_castsi512_ps($b),
+                ));
+                let b = _mm512_castps_si512(_mm512_shuffle_ps::<0xDD>(
+                    _mm512_castsi512_ps($a),
+                    _mm512_castsi512_ps($b),
+                ));
+                let z = load_zmm(&NTT_L1_Z.0[$i]);
+                let zq = load_zmm(&NTT_L1_ZQ.0[$i]);
+                let t = fqmul_vec(b, z, zq, q);
+                let a2 = _mm512_add_epi32(a, t);
+                let b2 = _mm512_sub_epi32(a, t);
+                $a = _mm512_unpacklo_epi32(a2, b2);
+                $b = _mm512_unpackhi_epi32(a2, b2);
+            }};
         }
 
-        // Layers len = 128, 64, 32, 16 (vlen = 8, 4, 2, 1 ZMM vectors).
-        let mut k = 0usize;
-        for vlen in [8usize, 4, 2, 1] {
-            let mut start = 0usize;
-            while start < 16 {
-                k += 1;
-                let z = _mm512_set1_epi32(ZETAS[k]);
-                let zq = _mm512_set1_epi32(ZETAS_QINV[k]);
-                for j in start..start + vlen {
-                    let t = fqmul_vec(v[j + vlen], z, zq, q);
-                    v[j + vlen] = _mm512_sub_epi32(v[j], t);
-                    v[j] = _mm512_add_epi32(v[j], t);
-                }
-                start += 2 * vlen;
-            }
+        // Layer len = 128 (vlen = 8, k = 1).
+        {
+            let z = _mm512_set1_epi32(ZETAS[1]);
+            let zq = _mm512_set1_epi32(ZETAS_QINV[1]);
+            ct_bf!(v0, v8, z, zq);
+            ct_bf!(v1, v9, z, zq);
+            ct_bf!(v2, v10, z, zq);
+            ct_bf!(v3, v11, z, zq);
+            ct_bf!(v4, v12, z, zq);
+            ct_bf!(v5, v13, z, zq);
+            ct_bf!(v6, v14, z, zq);
+            ct_bf!(v7, v15, z, zq);
         }
+        // Layer len = 64 (vlen = 4, k = 2, 3).
+        {
+            let z = _mm512_set1_epi32(ZETAS[2]);
+            let zq = _mm512_set1_epi32(ZETAS_QINV[2]);
+            ct_bf!(v0, v4, z, zq);
+            ct_bf!(v1, v5, z, zq);
+            ct_bf!(v2, v6, z, zq);
+            ct_bf!(v3, v7, z, zq);
+            let z = _mm512_set1_epi32(ZETAS[3]);
+            let zq = _mm512_set1_epi32(ZETAS_QINV[3]);
+            ct_bf!(v8, v12, z, zq);
+            ct_bf!(v9, v13, z, zq);
+            ct_bf!(v10, v14, z, zq);
+            ct_bf!(v11, v15, z, zq);
+        }
+        // Layer len = 32 (vlen = 2, k = 4..8).
+        {
+            let z = _mm512_set1_epi32(ZETAS[4]);
+            let zq = _mm512_set1_epi32(ZETAS_QINV[4]);
+            ct_bf!(v0, v2, z, zq);
+            ct_bf!(v1, v3, z, zq);
+            let z = _mm512_set1_epi32(ZETAS[5]);
+            let zq = _mm512_set1_epi32(ZETAS_QINV[5]);
+            ct_bf!(v4, v6, z, zq);
+            ct_bf!(v5, v7, z, zq);
+            let z = _mm512_set1_epi32(ZETAS[6]);
+            let zq = _mm512_set1_epi32(ZETAS_QINV[6]);
+            ct_bf!(v8, v10, z, zq);
+            ct_bf!(v9, v11, z, zq);
+            let z = _mm512_set1_epi32(ZETAS[7]);
+            let zq = _mm512_set1_epi32(ZETAS_QINV[7]);
+            ct_bf!(v12, v14, z, zq);
+            ct_bf!(v13, v15, z, zq);
+        }
+        // Layer len = 16 (vlen = 1, k = 8..16).
+        ct_bf!(v0, v1, _mm512_set1_epi32(ZETAS[8]), _mm512_set1_epi32(ZETAS_QINV[8]));
+        ct_bf!(v2, v3, _mm512_set1_epi32(ZETAS[9]), _mm512_set1_epi32(ZETAS_QINV[9]));
+        ct_bf!(v4, v5, _mm512_set1_epi32(ZETAS[10]), _mm512_set1_epi32(ZETAS_QINV[10]));
+        ct_bf!(v6, v7, _mm512_set1_epi32(ZETAS[11]), _mm512_set1_epi32(ZETAS_QINV[11]));
+        ct_bf!(v8, v9, _mm512_set1_epi32(ZETAS[12]), _mm512_set1_epi32(ZETAS_QINV[12]));
+        ct_bf!(v10, v11, _mm512_set1_epi32(ZETAS[13]), _mm512_set1_epi32(ZETAS_QINV[13]));
+        ct_bf!(v12, v13, _mm512_set1_epi32(ZETAS[14]), _mm512_set1_epi32(ZETAS_QINV[14]));
+        ct_bf!(v14, v15, _mm512_set1_epi32(ZETAS[15]), _mm512_set1_epi32(ZETAS_QINV[15]));
 
         // Layer len = 8: swap 256-bit halves across (v[2i], v[2i+1]).
-        for i in 0..8 {
-            let v0 = v[2 * i];
-            let v1 = v[2 * i + 1];
-            let a = _mm512_shuffle_i64x2::<0x44>(v0, v1); // [v0[0..8], v1[0..8]]
-            let b = _mm512_shuffle_i64x2::<0xEE>(v0, v1); // [v0[8..16], v1[8..16]]
-            let z0 = ZETAS[k + 1];
-            let z1 = ZETAS[k + 2];
-            let zq0 = ZETAS_QINV[k + 1];
-            let zq1 = ZETAS_QINV[k + 2];
-            k += 2;
-            let z = _mm512_mask_blend_epi32(0xFF00, _mm512_set1_epi32(z0), _mm512_set1_epi32(z1));
-            let zq =
-                _mm512_mask_blend_epi32(0xFF00, _mm512_set1_epi32(zq0), _mm512_set1_epi32(zq1));
-            let t = fqmul_vec(b, z, zq, q);
-            let a2 = _mm512_add_epi32(a, t);
-            let b2 = _mm512_sub_epi32(a, t);
-            v[2 * i] = _mm512_shuffle_i64x2::<0x44>(a2, b2);
-            v[2 * i + 1] = _mm512_shuffle_i64x2::<0xEE>(a2, b2);
-        }
+        pair_l8!(v0, v1, 0);
+        pair_l8!(v2, v3, 1);
+        pair_l8!(v4, v5, 2);
+        pair_l8!(v6, v7, 3);
+        pair_l8!(v8, v9, 4);
+        pair_l8!(v10, v11, 5);
+        pair_l8!(v12, v13, 6);
+        pair_l8!(v14, v15, 7);
 
         // Layer len = 4: swap 128-bit quarters across (v[2i], v[2i+1]).
-        for i in 0..8 {
-            let v0 = v[2 * i];
-            let v1 = v[2 * i + 1];
-            let a = _mm512_shuffle_i32x4::<0x88>(v0, v1); // [v0.q0, v0.q2, v1.q0, v1.q2]
-            let b = _mm512_shuffle_i32x4::<0xDD>(v0, v1); // [v0.q1, v0.q3, v1.q1, v1.q3]
-            let za = [
-                ZETAS[k + 1], ZETAS[k + 1], ZETAS[k + 1], ZETAS[k + 1],
-                ZETAS[k + 2], ZETAS[k + 2], ZETAS[k + 2], ZETAS[k + 2],
-                ZETAS[k + 3], ZETAS[k + 3], ZETAS[k + 3], ZETAS[k + 3],
-                ZETAS[k + 4], ZETAS[k + 4], ZETAS[k + 4], ZETAS[k + 4],
-            ];
-            let zqa = [
-                ZETAS_QINV[k + 1], ZETAS_QINV[k + 1], ZETAS_QINV[k + 1], ZETAS_QINV[k + 1],
-                ZETAS_QINV[k + 2], ZETAS_QINV[k + 2], ZETAS_QINV[k + 2], ZETAS_QINV[k + 2],
-                ZETAS_QINV[k + 3], ZETAS_QINV[k + 3], ZETAS_QINV[k + 3], ZETAS_QINV[k + 3],
-                ZETAS_QINV[k + 4], ZETAS_QINV[k + 4], ZETAS_QINV[k + 4], ZETAS_QINV[k + 4],
-            ];
-            k += 4;
-            let z = _mm512_loadu_si512(za.as_ptr().cast());
-            let zq = _mm512_loadu_si512(zqa.as_ptr().cast());
-            let t = fqmul_vec(b, z, zq, q);
-            let a2 = _mm512_add_epi32(a, t);
-            let b2 = _mm512_sub_epi32(a, t);
-            let t0 = _mm512_shuffle_i32x4::<0x44>(a2, b2); // [v0.q0, v0.q2, v0.q1, v0.q3]
-            let t1 = _mm512_shuffle_i32x4::<0xEE>(a2, b2); // [v1.q0, v1.q2, v1.q1, v1.q3]
-            v[2 * i] = _mm512_shuffle_i64x2::<0xD8>(t0, t0);
-            v[2 * i + 1] = _mm512_shuffle_i64x2::<0xD8>(t1, t1);
-        }
+        pair_l4!(v0, v1, 0);
+        pair_l4!(v2, v3, 1);
+        pair_l4!(v4, v5, 2);
+        pair_l4!(v6, v7, 3);
+        pair_l4!(v8, v9, 4);
+        pair_l4!(v10, v11, 5);
+        pair_l4!(v12, v13, 6);
+        pair_l4!(v14, v15, 7);
 
         // Layer len = 2: pair 64-bit halves across (v[2i], v[2i+1]).
-        for i in 0..8 {
-            let v0 = v[2 * i];
-            let v1 = v[2 * i + 1];
-            let a = _mm512_unpacklo_epi64(v0, v1);
-            let b = _mm512_unpackhi_epi64(v0, v1);
-            // Lanes: [v0[0,1], v1[0,1], v0[4,5], v1[4,5], v0[8,9], v1[8,9], v0[12,13], v1[12,13]]
-            let za = [
-                ZETAS[k + 1], ZETAS[k + 1], ZETAS[k + 5], ZETAS[k + 5],
-                ZETAS[k + 2], ZETAS[k + 2], ZETAS[k + 6], ZETAS[k + 6],
-                ZETAS[k + 3], ZETAS[k + 3], ZETAS[k + 7], ZETAS[k + 7],
-                ZETAS[k + 4], ZETAS[k + 4], ZETAS[k + 8], ZETAS[k + 8],
-            ];
-            let zqa = [
-                ZETAS_QINV[k + 1], ZETAS_QINV[k + 1], ZETAS_QINV[k + 5], ZETAS_QINV[k + 5],
-                ZETAS_QINV[k + 2], ZETAS_QINV[k + 2], ZETAS_QINV[k + 6], ZETAS_QINV[k + 6],
-                ZETAS_QINV[k + 3], ZETAS_QINV[k + 3], ZETAS_QINV[k + 7], ZETAS_QINV[k + 7],
-                ZETAS_QINV[k + 4], ZETAS_QINV[k + 4], ZETAS_QINV[k + 8], ZETAS_QINV[k + 8],
-            ];
-            k += 8;
-            let z = _mm512_loadu_si512(za.as_ptr().cast());
-            let zq = _mm512_loadu_si512(zqa.as_ptr().cast());
-            let t = fqmul_vec(b, z, zq, q);
-            let a2 = _mm512_add_epi32(a, t);
-            let b2 = _mm512_sub_epi32(a, t);
-            v[2 * i] = _mm512_unpacklo_epi64(a2, b2);
-            v[2 * i + 1] = _mm512_unpackhi_epi64(a2, b2);
-        }
+        pair_l2!(v0, v1, 0);
+        pair_l2!(v2, v3, 1);
+        pair_l2!(v4, v5, 2);
+        pair_l2!(v6, v7, 3);
+        pair_l2!(v8, v9, 4);
+        pair_l2!(v10, v11, 5);
+        pair_l2!(v12, v13, 6);
+        pair_l2!(v14, v15, 7);
 
         // Layer len = 1: pair even/odd 32-bit lanes across (v[2i], v[2i+1]).
-        for i in 0..8 {
-            let v0 = v[2 * i];
-            let v1 = v[2 * i + 1];
-            let a = _mm512_castps_si512(_mm512_shuffle_ps::<0x88>(
-                _mm512_castsi512_ps(v0),
-                _mm512_castsi512_ps(v1),
-            ));
-            let b = _mm512_castps_si512(_mm512_shuffle_ps::<0xDD>(
-                _mm512_castsi512_ps(v0),
-                _mm512_castsi512_ps(v1),
-            ));
-            // Lanes: [v0[0,2], v1[0,2], v0[4,6], v1[4,6], v0[8,10], v1[8,10], v0[12,14], v1[12,14]]
-            let za = [
-                ZETAS[k + 1], ZETAS[k + 2], ZETAS[k + 9], ZETAS[k + 10],
-                ZETAS[k + 3], ZETAS[k + 4], ZETAS[k + 11], ZETAS[k + 12],
-                ZETAS[k + 5], ZETAS[k + 6], ZETAS[k + 13], ZETAS[k + 14],
-                ZETAS[k + 7], ZETAS[k + 8], ZETAS[k + 15], ZETAS[k + 16],
-            ];
-            let zqa = [
-                ZETAS_QINV[k + 1], ZETAS_QINV[k + 2], ZETAS_QINV[k + 9], ZETAS_QINV[k + 10],
-                ZETAS_QINV[k + 3], ZETAS_QINV[k + 4], ZETAS_QINV[k + 11], ZETAS_QINV[k + 12],
-                ZETAS_QINV[k + 5], ZETAS_QINV[k + 6], ZETAS_QINV[k + 13], ZETAS_QINV[k + 14],
-                ZETAS_QINV[k + 7], ZETAS_QINV[k + 8], ZETAS_QINV[k + 15], ZETAS_QINV[k + 16],
-            ];
-            k += 16;
-            let z = _mm512_loadu_si512(za.as_ptr().cast());
-            let zq = _mm512_loadu_si512(zqa.as_ptr().cast());
-            let t = fqmul_vec(b, z, zq, q);
-            let a2 = _mm512_add_epi32(a, t);
-            let b2 = _mm512_sub_epi32(a, t);
-            v[2 * i] = _mm512_unpacklo_epi32(a2, b2);
-            v[2 * i + 1] = _mm512_unpackhi_epi32(a2, b2);
-        }
-        debug_assert_eq!(k, 255);
+        pair_l1!(v0, v1, 0);
+        pair_l1!(v2, v3, 1);
+        pair_l1!(v4, v5, 2);
+        pair_l1!(v6, v7, 3);
+        pair_l1!(v8, v9, 4);
+        pair_l1!(v10, v11, 5);
+        pair_l1!(v12, v13, 6);
+        pair_l1!(v14, v15, 7);
 
         let c_round = _mm512_set1_epi32(1 << 22);
-        for i in 0..16 {
-            _mm512_store_si512(ptr.add(i * 16).cast(), reduce32_vec(v[i], q, c_round));
-        }
+        _mm512_store_si512(ptr.cast(), reduce32_vec(v0, q, c_round));
+        _mm512_store_si512(ptr.add(16).cast(), reduce32_vec(v1, q, c_round));
+        _mm512_store_si512(ptr.add(32).cast(), reduce32_vec(v2, q, c_round));
+        _mm512_store_si512(ptr.add(48).cast(), reduce32_vec(v3, q, c_round));
+        _mm512_store_si512(ptr.add(64).cast(), reduce32_vec(v4, q, c_round));
+        _mm512_store_si512(ptr.add(80).cast(), reduce32_vec(v5, q, c_round));
+        _mm512_store_si512(ptr.add(96).cast(), reduce32_vec(v6, q, c_round));
+        _mm512_store_si512(ptr.add(112).cast(), reduce32_vec(v7, q, c_round));
+        _mm512_store_si512(ptr.add(128).cast(), reduce32_vec(v8, q, c_round));
+        _mm512_store_si512(ptr.add(144).cast(), reduce32_vec(v9, q, c_round));
+        _mm512_store_si512(ptr.add(160).cast(), reduce32_vec(v10, q, c_round));
+        _mm512_store_si512(ptr.add(176).cast(), reduce32_vec(v11, q, c_round));
+        _mm512_store_si512(ptr.add(192).cast(), reduce32_vec(v12, q, c_round));
+        _mm512_store_si512(ptr.add(208).cast(), reduce32_vec(v13, q, c_round));
+        _mm512_store_si512(ptr.add(224).cast(), reduce32_vec(v14, q, c_round));
+        _mm512_store_si512(ptr.add(240).cast(), reduce32_vec(v15, q, c_round));
     }
 }
 
+/// Inverse NTT scaled to Montgomery domain (`256^-1 * R^2 mod q`).
+///
+/// # Safety
+/// Caller must ensure CPU supports `avx512f`, `avx512vl`, `avx512dq`, and `avx512bw`.
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw")]
 pub(crate) unsafe fn inv_ntt_tomont_avx512(p: &mut Poly) {
-    unsafe { inv_ntt_scaled_avx512(p, F_MONT, F_MONT_QINV) };
+    // SAFETY: Target features match `inv_ntt_scaled_avx512`.
+    unsafe { inv_ntt_scaled_avx512::<F_MONT, F_MONT_QINV>(p) };
 }
 
+/// Inverse NTT scaled to standard domain (`256^-1 * R mod q`).
+///
+/// # Safety
+/// Caller must ensure CPU supports `avx512f`, `avx512vl`, `avx512dq`, and `avx512bw`.
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw")]
 pub(crate) unsafe fn inv_ntt_std_avx512(p: &mut Poly) {
-    unsafe { inv_ntt_scaled_avx512(p, F_STD, F_STD_QINV) };
+    // SAFETY: Target features match `inv_ntt_scaled_avx512`.
+    unsafe { inv_ntt_scaled_avx512::<F_STD, F_STD_QINV>(p) };
 }
 
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw")]
-unsafe fn inv_ntt_scaled_avx512(p: &mut Poly, f: i32, f_qinv: i32) {
+#[inline]
+unsafe fn inv_ntt_scaled_avx512<const F: i32, const F_QINV: i32>(p: &mut Poly) {
+    // SAFETY: Caller guarantees AVX-512F/VL/DQ/BW. `Poly` is 64-byte aligned with 256 `i32`s, and
+    // all twiddle tables are `#[repr(C, align(64))]` in `.rodata`.
     unsafe {
         let q = _mm512_set1_epi32(Q);
         let ptr = p.0.as_mut_ptr();
-        let mut v = [_mm512_setzero_si512(); 16];
-        for i in 0..16 {
-            v[i] = _mm512_load_si512(ptr.add(i * 16).cast());
+        let mut v0 = _mm512_load_si512(ptr.cast());
+        let mut v1 = _mm512_load_si512(ptr.add(16).cast());
+        let mut v2 = _mm512_load_si512(ptr.add(32).cast());
+        let mut v3 = _mm512_load_si512(ptr.add(48).cast());
+        let mut v4 = _mm512_load_si512(ptr.add(64).cast());
+        let mut v5 = _mm512_load_si512(ptr.add(80).cast());
+        let mut v6 = _mm512_load_si512(ptr.add(96).cast());
+        let mut v7 = _mm512_load_si512(ptr.add(112).cast());
+        let mut v8 = _mm512_load_si512(ptr.add(128).cast());
+        let mut v9 = _mm512_load_si512(ptr.add(144).cast());
+        let mut v10 = _mm512_load_si512(ptr.add(160).cast());
+        let mut v11 = _mm512_load_si512(ptr.add(176).cast());
+        let mut v12 = _mm512_load_si512(ptr.add(192).cast());
+        let mut v13 = _mm512_load_si512(ptr.add(208).cast());
+        let mut v14 = _mm512_load_si512(ptr.add(224).cast());
+        let mut v15 = _mm512_load_si512(ptr.add(240).cast());
+
+        macro_rules! pair_l1 {
+            ($a:ident, $b:ident, $i:expr) => {{
+                let a = _mm512_castps_si512(_mm512_shuffle_ps::<0x88>(
+                    _mm512_castsi512_ps($a),
+                    _mm512_castsi512_ps($b),
+                ));
+                let b = _mm512_castps_si512(_mm512_shuffle_ps::<0xDD>(
+                    _mm512_castsi512_ps($a),
+                    _mm512_castsi512_ps($b),
+                ));
+                let z = load_zmm(&INV_L1_Z.0[$i]);
+                let zq = load_zmm(&INV_L1_ZQ.0[$i]);
+                let a2 = _mm512_add_epi32(a, b);
+                let b2 = fqmul_vec(_mm512_sub_epi32(b, a), z, zq, q);
+                $a = _mm512_unpacklo_epi32(a2, b2);
+                $b = _mm512_unpackhi_epi32(a2, b2);
+            }};
+        }
+        macro_rules! pair_l2 {
+            ($a:ident, $b:ident, $i:expr) => {{
+                let a = _mm512_unpacklo_epi64($a, $b);
+                let b = _mm512_unpackhi_epi64($a, $b);
+                let z = load_zmm(&INV_L2_Z.0[$i]);
+                let zq = load_zmm(&INV_L2_ZQ.0[$i]);
+                let a2 = _mm512_add_epi32(a, b);
+                let b2 = fqmul_vec_dup(_mm512_sub_epi32(b, a), z, zq, q);
+                $a = _mm512_unpacklo_epi64(a2, b2);
+                $b = _mm512_unpackhi_epi64(a2, b2);
+            }};
+        }
+        macro_rules! pair_l4 {
+            ($a:ident, $b:ident, $i:expr) => {{
+                let a = _mm512_shuffle_i32x4::<0x88>($a, $b);
+                let b = _mm512_shuffle_i32x4::<0xDD>($a, $b);
+                let z = load_zmm(&INV_L4_Z.0[$i]);
+                let zq = load_zmm(&INV_L4_ZQ.0[$i]);
+                let a2 = _mm512_add_epi32(a, b);
+                let b2 = fqmul_vec_dup(_mm512_sub_epi32(b, a), z, zq, q);
+                let t0 = _mm512_shuffle_i32x4::<0x44>(a2, b2);
+                let t1 = _mm512_shuffle_i32x4::<0xEE>(a2, b2);
+                $a = _mm512_shuffle_i64x2::<0xD8>(t0, t0);
+                $b = _mm512_shuffle_i64x2::<0xD8>(t1, t1);
+            }};
+        }
+        macro_rules! pair_l8 {
+            ($a:ident, $b:ident, $i:expr) => {{
+                let a = _mm512_shuffle_i64x2::<0x44>($a, $b);
+                let b = _mm512_shuffle_i64x2::<0xEE>($a, $b);
+                let z = load_zmm(&INV_L8_Z.0[$i]);
+                let zq = load_zmm(&INV_L8_ZQ.0[$i]);
+                let a2 = _mm512_add_epi32(a, b);
+                let b2 = fqmul_vec_dup(_mm512_sub_epi32(b, a), z, zq, q);
+                $a = _mm512_shuffle_i64x2::<0x44>(a2, b2);
+                $b = _mm512_shuffle_i64x2::<0xEE>(a2, b2);
+            }};
+        }
+        macro_rules! gs_bf {
+            ($a:ident, $b:ident, $z:expr, $zq:expr) => {{
+                let t = $a;
+                $a = _mm512_add_epi32(t, $b);
+                $b = fqmul_vec_dup(_mm512_sub_epi32($b, t), $z, $zq, q);
+            }};
         }
 
         // Layer len = 1 (reverse k: 255..128).
-        let mut k = 256usize;
-        for i in 0..8 {
-            let v0 = v[2 * i];
-            let v1 = v[2 * i + 1];
-            let a = _mm512_castps_si512(_mm512_shuffle_ps::<0x88>(
-                _mm512_castsi512_ps(v0),
-                _mm512_castsi512_ps(v1),
-            ));
-            let b = _mm512_castps_si512(_mm512_shuffle_ps::<0xDD>(
-                _mm512_castsi512_ps(v0),
-                _mm512_castsi512_ps(v1),
-            ));
-            let za = [
-                ZETAS[k - 1], ZETAS[k - 2], ZETAS[k - 9], ZETAS[k - 10],
-                ZETAS[k - 3], ZETAS[k - 4], ZETAS[k - 11], ZETAS[k - 12],
-                ZETAS[k - 5], ZETAS[k - 6], ZETAS[k - 13], ZETAS[k - 14],
-                ZETAS[k - 7], ZETAS[k - 8], ZETAS[k - 15], ZETAS[k - 16],
-            ];
-            let zqa = [
-                ZETAS_QINV[k - 1], ZETAS_QINV[k - 2], ZETAS_QINV[k - 9], ZETAS_QINV[k - 10],
-                ZETAS_QINV[k - 3], ZETAS_QINV[k - 4], ZETAS_QINV[k - 11], ZETAS_QINV[k - 12],
-                ZETAS_QINV[k - 5], ZETAS_QINV[k - 6], ZETAS_QINV[k - 13], ZETAS_QINV[k - 14],
-                ZETAS_QINV[k - 7], ZETAS_QINV[k - 8], ZETAS_QINV[k - 15], ZETAS_QINV[k - 16],
-            ];
-            k -= 16;
-            let z = _mm512_loadu_si512(za.as_ptr().cast());
-            let zq = _mm512_loadu_si512(zqa.as_ptr().cast());
-            let a2 = _mm512_add_epi32(a, b);
-            let b2 = fqmul_vec(_mm512_sub_epi32(b, a), z, zq, q);
-            v[2 * i] = _mm512_unpacklo_epi32(a2, b2);
-            v[2 * i + 1] = _mm512_unpackhi_epi32(a2, b2);
-        }
+        pair_l1!(v0, v1, 0);
+        pair_l1!(v2, v3, 1);
+        pair_l1!(v4, v5, 2);
+        pair_l1!(v6, v7, 3);
+        pair_l1!(v8, v9, 4);
+        pair_l1!(v10, v11, 5);
+        pair_l1!(v12, v13, 6);
+        pair_l1!(v14, v15, 7);
 
         // Layer len = 2.
-        for i in 0..8 {
-            let v0 = v[2 * i];
-            let v1 = v[2 * i + 1];
-            let a = _mm512_unpacklo_epi64(v0, v1);
-            let b = _mm512_unpackhi_epi64(v0, v1);
-            let za = [
-                ZETAS[k - 1], ZETAS[k - 1], ZETAS[k - 5], ZETAS[k - 5],
-                ZETAS[k - 2], ZETAS[k - 2], ZETAS[k - 6], ZETAS[k - 6],
-                ZETAS[k - 3], ZETAS[k - 3], ZETAS[k - 7], ZETAS[k - 7],
-                ZETAS[k - 4], ZETAS[k - 4], ZETAS[k - 8], ZETAS[k - 8],
-            ];
-            let zqa = [
-                ZETAS_QINV[k - 1], ZETAS_QINV[k - 1], ZETAS_QINV[k - 5], ZETAS_QINV[k - 5],
-                ZETAS_QINV[k - 2], ZETAS_QINV[k - 2], ZETAS_QINV[k - 6], ZETAS_QINV[k - 6],
-                ZETAS_QINV[k - 3], ZETAS_QINV[k - 3], ZETAS_QINV[k - 7], ZETAS_QINV[k - 7],
-                ZETAS_QINV[k - 4], ZETAS_QINV[k - 4], ZETAS_QINV[k - 8], ZETAS_QINV[k - 8],
-            ];
-            k -= 8;
-            let z = _mm512_loadu_si512(za.as_ptr().cast());
-            let zq = _mm512_loadu_si512(zqa.as_ptr().cast());
-            let a2 = _mm512_add_epi32(a, b);
-            let b2 = fqmul_vec(_mm512_sub_epi32(b, a), z, zq, q);
-            v[2 * i] = _mm512_unpacklo_epi64(a2, b2);
-            v[2 * i + 1] = _mm512_unpackhi_epi64(a2, b2);
-        }
+        pair_l2!(v0, v1, 0);
+        pair_l2!(v2, v3, 1);
+        pair_l2!(v4, v5, 2);
+        pair_l2!(v6, v7, 3);
+        pair_l2!(v8, v9, 4);
+        pair_l2!(v10, v11, 5);
+        pair_l2!(v12, v13, 6);
+        pair_l2!(v14, v15, 7);
 
         // Layer len = 4.
-        for i in 0..8 {
-            let v0 = v[2 * i];
-            let v1 = v[2 * i + 1];
-            let a = _mm512_shuffle_i32x4::<0x88>(v0, v1);
-            let b = _mm512_shuffle_i32x4::<0xDD>(v0, v1);
-            let za = [
-                ZETAS[k - 1], ZETAS[k - 1], ZETAS[k - 1], ZETAS[k - 1],
-                ZETAS[k - 2], ZETAS[k - 2], ZETAS[k - 2], ZETAS[k - 2],
-                ZETAS[k - 3], ZETAS[k - 3], ZETAS[k - 3], ZETAS[k - 3],
-                ZETAS[k - 4], ZETAS[k - 4], ZETAS[k - 4], ZETAS[k - 4],
-            ];
-            let zqa = [
-                ZETAS_QINV[k - 1], ZETAS_QINV[k - 1], ZETAS_QINV[k - 1], ZETAS_QINV[k - 1],
-                ZETAS_QINV[k - 2], ZETAS_QINV[k - 2], ZETAS_QINV[k - 2], ZETAS_QINV[k - 2],
-                ZETAS_QINV[k - 3], ZETAS_QINV[k - 3], ZETAS_QINV[k - 3], ZETAS_QINV[k - 3],
-                ZETAS_QINV[k - 4], ZETAS_QINV[k - 4], ZETAS_QINV[k - 4], ZETAS_QINV[k - 4],
-            ];
-            k -= 4;
-            let z = _mm512_loadu_si512(za.as_ptr().cast());
-            let zq = _mm512_loadu_si512(zqa.as_ptr().cast());
-            let a2 = _mm512_add_epi32(a, b);
-            let b2 = fqmul_vec(_mm512_sub_epi32(b, a), z, zq, q);
-            let t0 = _mm512_shuffle_i32x4::<0x44>(a2, b2);
-            let t1 = _mm512_shuffle_i32x4::<0xEE>(a2, b2);
-            v[2 * i] = _mm512_shuffle_i64x2::<0xD8>(t0, t0);
-            v[2 * i + 1] = _mm512_shuffle_i64x2::<0xD8>(t1, t1);
-        }
+        pair_l4!(v0, v1, 0);
+        pair_l4!(v2, v3, 1);
+        pair_l4!(v4, v5, 2);
+        pair_l4!(v6, v7, 3);
+        pair_l4!(v8, v9, 4);
+        pair_l4!(v10, v11, 5);
+        pair_l4!(v12, v13, 6);
+        pair_l4!(v14, v15, 7);
 
         // Layer len = 8.
-        for i in 0..8 {
-            let v0 = v[2 * i];
-            let v1 = v[2 * i + 1];
-            let a = _mm512_shuffle_i64x2::<0x44>(v0, v1);
-            let b = _mm512_shuffle_i64x2::<0xEE>(v0, v1);
-            let z0 = ZETAS[k - 1];
-            let z1 = ZETAS[k - 2];
-            let zq0 = ZETAS_QINV[k - 1];
-            let zq1 = ZETAS_QINV[k - 2];
-            k -= 2;
-            let z = _mm512_mask_blend_epi32(0xFF00, _mm512_set1_epi32(z0), _mm512_set1_epi32(z1));
-            let zq =
-                _mm512_mask_blend_epi32(0xFF00, _mm512_set1_epi32(zq0), _mm512_set1_epi32(zq1));
-            let a2 = _mm512_add_epi32(a, b);
-            let b2 = fqmul_vec(_mm512_sub_epi32(b, a), z, zq, q);
-            v[2 * i] = _mm512_shuffle_i64x2::<0x44>(a2, b2);
-            v[2 * i + 1] = _mm512_shuffle_i64x2::<0xEE>(a2, b2);
+        pair_l8!(v0, v1, 0);
+        pair_l8!(v2, v3, 1);
+        pair_l8!(v4, v5, 2);
+        pair_l8!(v6, v7, 3);
+        pair_l8!(v8, v9, 4);
+        pair_l8!(v10, v11, 5);
+        pair_l8!(v12, v13, 6);
+        pair_l8!(v14, v15, 7);
+
+        // Layer len = 16 (vlen = 1, k = 15 down to 8).
+        gs_bf!(v0, v1, _mm512_set1_epi32(ZETAS[15]), _mm512_set1_epi32(ZETAS_QINV[15]));
+        gs_bf!(v2, v3, _mm512_set1_epi32(ZETAS[14]), _mm512_set1_epi32(ZETAS_QINV[14]));
+        gs_bf!(v4, v5, _mm512_set1_epi32(ZETAS[13]), _mm512_set1_epi32(ZETAS_QINV[13]));
+        gs_bf!(v6, v7, _mm512_set1_epi32(ZETAS[12]), _mm512_set1_epi32(ZETAS_QINV[12]));
+        gs_bf!(v8, v9, _mm512_set1_epi32(ZETAS[11]), _mm512_set1_epi32(ZETAS_QINV[11]));
+        gs_bf!(v10, v11, _mm512_set1_epi32(ZETAS[10]), _mm512_set1_epi32(ZETAS_QINV[10]));
+        gs_bf!(v12, v13, _mm512_set1_epi32(ZETAS[9]), _mm512_set1_epi32(ZETAS_QINV[9]));
+        gs_bf!(v14, v15, _mm512_set1_epi32(ZETAS[8]), _mm512_set1_epi32(ZETAS_QINV[8]));
+
+        // Layer len = 32 (vlen = 2, k = 7 down to 4).
+        {
+            let z = _mm512_set1_epi32(ZETAS[7]);
+            let zq = _mm512_set1_epi32(ZETAS_QINV[7]);
+            gs_bf!(v0, v2, z, zq);
+            gs_bf!(v1, v3, z, zq);
+            let z = _mm512_set1_epi32(ZETAS[6]);
+            let zq = _mm512_set1_epi32(ZETAS_QINV[6]);
+            gs_bf!(v4, v6, z, zq);
+            gs_bf!(v5, v7, z, zq);
+            let z = _mm512_set1_epi32(ZETAS[5]);
+            let zq = _mm512_set1_epi32(ZETAS_QINV[5]);
+            gs_bf!(v8, v10, z, zq);
+            gs_bf!(v9, v11, z, zq);
+            let z = _mm512_set1_epi32(ZETAS[4]);
+            let zq = _mm512_set1_epi32(ZETAS_QINV[4]);
+            gs_bf!(v12, v14, z, zq);
+            gs_bf!(v13, v15, z, zq);
         }
 
-        // Layers len = 16, 32, 64, 128 (vlen = 1, 2, 4, 8).
-        for vlen in [1usize, 2, 4, 8] {
-            let mut start = 0usize;
-            while start < 16 {
-                k -= 1;
-                let z = _mm512_set1_epi32(ZETAS[k]);
-                let zq = _mm512_set1_epi32(ZETAS_QINV[k]);
-                for j in start..start + vlen {
-                    let t = v[j];
-                    v[j] = _mm512_add_epi32(t, v[j + vlen]);
-                    v[j + vlen] = fqmul_vec(_mm512_sub_epi32(v[j + vlen], t), z, zq, q);
-                }
-                start += 2 * vlen;
-            }
+        // Layer len = 64 (vlen = 4, k = 3, 2).
+        {
+            let z = _mm512_set1_epi32(ZETAS[3]);
+            let zq = _mm512_set1_epi32(ZETAS_QINV[3]);
+            gs_bf!(v0, v4, z, zq);
+            gs_bf!(v1, v5, z, zq);
+            gs_bf!(v2, v6, z, zq);
+            gs_bf!(v3, v7, z, zq);
+            let z = _mm512_set1_epi32(ZETAS[2]);
+            let zq = _mm512_set1_epi32(ZETAS_QINV[2]);
+            gs_bf!(v8, v12, z, zq);
+            gs_bf!(v9, v13, z, zq);
+            gs_bf!(v10, v14, z, zq);
+            gs_bf!(v11, v15, z, zq);
         }
-        debug_assert_eq!(k, 1);
 
-        let fv = _mm512_set1_epi32(f);
-        let fqv = _mm512_set1_epi32(f_qinv);
-        for i in 0..16 {
-            _mm512_store_si512(ptr.add(i * 16).cast(), fqmul_vec(v[i], fv, fqv, q));
+        // Layer len = 128 (vlen = 8, k = 1).
+        {
+            let z = _mm512_set1_epi32(ZETAS[1]);
+            let zq = _mm512_set1_epi32(ZETAS_QINV[1]);
+            gs_bf!(v0, v8, z, zq);
+            gs_bf!(v1, v9, z, zq);
+            gs_bf!(v2, v10, z, zq);
+            gs_bf!(v3, v11, z, zq);
+            gs_bf!(v4, v12, z, zq);
+            gs_bf!(v5, v13, z, zq);
+            gs_bf!(v6, v14, z, zq);
+            gs_bf!(v7, v15, z, zq);
         }
+
+        let fv = _mm512_set1_epi32(F);
+        let fqv = _mm512_set1_epi32(F_QINV);
+        _mm512_store_si512(ptr.cast(), fqmul_vec_dup(v0, fv, fqv, q));
+        _mm512_store_si512(ptr.add(16).cast(), fqmul_vec_dup(v1, fv, fqv, q));
+        _mm512_store_si512(ptr.add(32).cast(), fqmul_vec_dup(v2, fv, fqv, q));
+        _mm512_store_si512(ptr.add(48).cast(), fqmul_vec_dup(v3, fv, fqv, q));
+        _mm512_store_si512(ptr.add(64).cast(), fqmul_vec_dup(v4, fv, fqv, q));
+        _mm512_store_si512(ptr.add(80).cast(), fqmul_vec_dup(v5, fv, fqv, q));
+        _mm512_store_si512(ptr.add(96).cast(), fqmul_vec_dup(v6, fv, fqv, q));
+        _mm512_store_si512(ptr.add(112).cast(), fqmul_vec_dup(v7, fv, fqv, q));
+        _mm512_store_si512(ptr.add(128).cast(), fqmul_vec_dup(v8, fv, fqv, q));
+        _mm512_store_si512(ptr.add(144).cast(), fqmul_vec_dup(v9, fv, fqv, q));
+        _mm512_store_si512(ptr.add(160).cast(), fqmul_vec_dup(v10, fv, fqv, q));
+        _mm512_store_si512(ptr.add(176).cast(), fqmul_vec_dup(v11, fv, fqv, q));
+        _mm512_store_si512(ptr.add(192).cast(), fqmul_vec_dup(v12, fv, fqv, q));
+        _mm512_store_si512(ptr.add(208).cast(), fqmul_vec_dup(v13, fv, fqv, q));
+        _mm512_store_si512(ptr.add(224).cast(), fqmul_vec_dup(v14, fv, fqv, q));
+        _mm512_store_si512(ptr.add(240).cast(), fqmul_vec_dup(v15, fv, fqv, q));
     }
 }
 
+/// Pointwise Montgomery multiplication in the NTT domain.
+///
+/// # Safety
+/// Caller must ensure CPU supports `avx512f`, `avx512vl`, `avx512dq`, and `avx512bw`.
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw")]
 pub(crate) unsafe fn pointwise_mul_avx512(a: &Poly, b: &Poly, out: &mut Poly) {
+    // SAFETY: All `Poly` operands are 64-byte aligned with 256 `i32`s; offsets are in `0..256`.
     unsafe {
         let q = _mm512_set1_epi32(Q);
         let qinv = _mm512_set1_epi32(QINV);
@@ -383,8 +723,14 @@ pub(crate) unsafe fn pointwise_mul_avx512(a: &Poly, b: &Poly, out: &mut Poly) {
     }
 }
 
+/// Inner product `sum_j row[j] * vec[j]` in the NTT domain with single Montgomery reduction.
+///
+/// # Safety
+/// Caller must ensure CPU supports `avx512f`, `avx512vl`, `avx512dq`, and `avx512bw`.
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw")]
 pub(crate) unsafe fn pointwise_mul_acc_avx512(row: &[Poly], vec: &[Poly], out: &mut Poly) {
+    assert_eq!(row.len(), vec.len());
+    // SAFETY: All `Poly` operands are 64-byte aligned with 256 `i32`s; `j < row.len() == vec.len()`.
     unsafe {
         let q = _mm512_set1_epi32(Q);
         let qinv = _mm512_set1_epi32(QINV);
@@ -410,6 +756,10 @@ pub(crate) unsafe fn pointwise_mul_acc_avx512(row: &[Poly], vec: &[Poly], out: &
     }
 }
 
+/// Fused `sum_j row[j] * vec[j] - c * t1_2d` in the NTT domain.
+///
+/// # Safety
+/// Caller must ensure CPU supports `avx512f`, `avx512vl`, `avx512dq`, and `avx512bw`.
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw")]
 pub(crate) unsafe fn pointwise_mul_acc_sub_avx512(
     row: &[Poly],
@@ -418,6 +768,8 @@ pub(crate) unsafe fn pointwise_mul_acc_sub_avx512(
     t1_2d: &Poly,
     out: &mut Poly,
 ) {
+    assert_eq!(row.len(), vec.len());
+    // SAFETY: All `Poly` operands are 64-byte aligned with 256 `i32`s; `j < row.len() == vec.len()`.
     unsafe {
         let q = _mm512_set1_epi32(Q);
         let qinv = _mm512_set1_epi32(QINV);
@@ -453,8 +805,13 @@ pub(crate) unsafe fn pointwise_mul_acc_sub_avx512(
     }
 }
 
+/// Coefficient-wise polynomial addition (`out = a + b`).
+///
+/// # Safety
+/// Caller must ensure CPU supports `avx512f`, `avx512vl`, `avx512dq`, and `avx512bw`.
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw")]
 pub(crate) unsafe fn poly_add_avx512(a: &Poly, b: &Poly, out: &mut Poly) {
+    // SAFETY: All `Poly` operands are 64-byte aligned with 256 `i32`s.
     unsafe {
         for i in (0..256).step_by(16) {
             let va = _mm512_load_si512(a.0.as_ptr().add(i).cast());
@@ -464,8 +821,13 @@ pub(crate) unsafe fn poly_add_avx512(a: &Poly, b: &Poly, out: &mut Poly) {
     }
 }
 
+/// Coefficient-wise polynomial subtraction (`out = a - b`).
+///
+/// # Safety
+/// Caller must ensure CPU supports `avx512f`, `avx512vl`, `avx512dq`, and `avx512bw`.
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw")]
 pub(crate) unsafe fn poly_sub_avx512(a: &Poly, b: &Poly, out: &mut Poly) {
+    // SAFETY: All `Poly` operands are 64-byte aligned with 256 `i32`s.
     unsafe {
         for i in (0..256).step_by(16) {
             let va = _mm512_load_si512(a.0.as_ptr().add(i).cast());
@@ -475,8 +837,13 @@ pub(crate) unsafe fn poly_sub_avx512(a: &Poly, b: &Poly, out: &mut Poly) {
     }
 }
 
+/// In-place shift-only reduction modulo `q`.
+///
+/// # Safety
+/// Caller must ensure CPU supports `avx512f`, `avx512vl`, `avx512dq`, and `avx512bw`.
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw")]
 pub(crate) unsafe fn reduce32_poly_avx512(p: &mut Poly) {
+    // SAFETY: `Poly` is 64-byte aligned with 256 `i32`s.
     unsafe {
         let q = _mm512_set1_epi32(Q);
         let c_round = _mm512_set1_epi32(1 << 22);
@@ -488,8 +855,13 @@ pub(crate) unsafe fn reduce32_poly_avx512(p: &mut Poly) {
     }
 }
 
+/// In-place conditional addition of `q` mapping `(-q, q)` to `[0, q)`.
+///
+/// # Safety
+/// Caller must ensure CPU supports `avx512f`, `avx512vl`, `avx512dq`, and `avx512bw`.
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw")]
 pub(crate) unsafe fn caddq_poly_avx512(p: &mut Poly) {
+    // SAFETY: `Poly` is 64-byte aligned with 256 `i32`s.
     unsafe {
         let q = _mm512_set1_epi32(Q);
         let ptr = p.0.as_mut_ptr();
@@ -500,8 +872,13 @@ pub(crate) unsafe fn caddq_poly_avx512(p: &mut Poly) {
     }
 }
 
+/// FIPS 204 Algorithm 35 (`Power2Round`) over all 256 coefficients.
+///
+/// # Safety
+/// Caller must ensure CPU supports `avx512f`, `avx512vl`, `avx512dq`, and `avx512bw`.
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw")]
 pub(crate) unsafe fn power2round_avx512(a: &Poly, a1: &mut Poly, a0: &mut Poly) {
+    // SAFETY: All `Poly` operands are 64-byte aligned with 256 `i32`s.
     unsafe {
         let off = _mm512_set1_epi32((1 << 12) - 1);
         for i in (0..256).step_by(16) {
@@ -516,6 +893,7 @@ pub(crate) unsafe fn power2round_avx512(a: &Poly, a1: &mut Poly, a0: &mut Poly) 
 
 #[inline(always)]
 unsafe fn decompose_32_vec(a: __m512i) -> (__m512i, __m512i) {
+    // SAFETY: Caller guarantees AVX-512F/VL/DQ/BW.
     unsafe {
         let c127 = _mm512_set1_epi32(127);
         let mul = _mm512_set1_epi32(1025);
@@ -539,6 +917,7 @@ unsafe fn decompose_32_vec(a: __m512i) -> (__m512i, __m512i) {
 
 #[inline(always)]
 unsafe fn decompose_88_vec(a: __m512i) -> (__m512i, __m512i) {
+    // SAFETY: Caller guarantees AVX-512F/VL/DQ/BW.
     unsafe {
         let c127 = _mm512_set1_epi32(127);
         let mul = _mm512_set1_epi32(11_275);
@@ -560,8 +939,13 @@ unsafe fn decompose_88_vec(a: __m512i) -> (__m512i, __m512i) {
     }
 }
 
+/// FIPS 204 Algorithm 36 (`Decompose`) for `gamma2 = (q - 1) / 32`.
+///
+/// # Safety
+/// Caller must ensure CPU supports `avx512f`, `avx512vl`, `avx512dq`, and `avx512bw`.
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw")]
 pub(crate) unsafe fn decompose_32_avx512(a: &Poly, a1: &mut Poly, a0: &mut Poly) {
+    // SAFETY: All `Poly` operands are 64-byte aligned with 256 `i32`s.
     unsafe {
         for i in (0..256).step_by(16) {
             let va = _mm512_load_si512(a.0.as_ptr().add(i).cast());
@@ -572,8 +956,13 @@ pub(crate) unsafe fn decompose_32_avx512(a: &Poly, a1: &mut Poly, a0: &mut Poly)
     }
 }
 
+/// FIPS 204 Algorithm 36 (`Decompose`) for `gamma2 = (q - 1) / 88`.
+///
+/// # Safety
+/// Caller must ensure CPU supports `avx512f`, `avx512vl`, `avx512dq`, and `avx512bw`.
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw")]
 pub(crate) unsafe fn decompose_88_avx512(a: &Poly, a1: &mut Poly, a0: &mut Poly) {
+    // SAFETY: All `Poly` operands are 64-byte aligned with 256 `i32`s.
     unsafe {
         for i in (0..256).step_by(16) {
             let va = _mm512_load_si512(a.0.as_ptr().add(i).cast());
@@ -584,6 +973,10 @@ pub(crate) unsafe fn decompose_88_avx512(a: &Poly, a1: &mut Poly, a0: &mut Poly)
     }
 }
 
+/// FIPS 204 `MakeHint` for `gamma2 = (q - 1) / 32`.
+///
+/// # Safety
+/// Caller must ensure CPU supports `avx512f`, `avx512vl`, `avx512dq`, and `avx512bw`.
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw")]
 pub(crate) unsafe fn make_hint_32_avx512(
     a0: &Poly,
@@ -591,9 +984,14 @@ pub(crate) unsafe fn make_hint_32_avx512(
     out_indices: &mut [u8],
     written: usize,
 ) -> usize {
+    // SAFETY: Target features match `make_hint_avx512`.
     unsafe { make_hint_avx512(a0, a1, GAMMA2_32, out_indices, written) }
 }
 
+/// FIPS 204 `MakeHint` for `gamma2 = (q - 1) / 88`.
+///
+/// # Safety
+/// Caller must ensure CPU supports `avx512f`, `avx512vl`, `avx512dq`, and `avx512bw`.
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw")]
 pub(crate) unsafe fn make_hint_88_avx512(
     a0: &Poly,
@@ -601,6 +999,7 @@ pub(crate) unsafe fn make_hint_88_avx512(
     out_indices: &mut [u8],
     written: usize,
 ) -> usize {
+    // SAFETY: Target features match `make_hint_avx512`.
     unsafe { make_hint_avx512(a0, a1, GAMMA2_88, out_indices, written) }
 }
 
@@ -612,6 +1011,8 @@ unsafe fn make_hint_avx512(
     out_indices: &mut [u8],
     mut written: usize,
 ) -> usize {
+    // SAFETY: All `Poly` operands are 64-byte aligned with 256 `i32`s; `out_indices[written]` is
+    // bounds-checked against `cap = out_indices.len()`.
     unsafe {
         let g2 = _mm512_set1_epi32(gamma2);
         let neg_g2 = _mm512_set1_epi32(-gamma2);
@@ -641,8 +1042,13 @@ unsafe fn make_hint_avx512(
     }
 }
 
+/// FIPS 204 `UseHint` for `gamma2 = (q - 1) / 32`.
+///
+/// # Safety
+/// Caller must ensure CPU supports `avx512f`, `avx512vl`, `avx512dq`, and `avx512bw`.
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw")]
 pub(crate) unsafe fn use_hint_32_avx512(a: &Poly, hint_indices: &[u8], out: &mut Poly) {
+    // SAFETY: `a` and `out` are 64-byte aligned with 256 `i32`s; `idx >> 4 < 16` for all `u8`.
     unsafe {
         let mut bits = [0u16; 16];
         for &idx in hint_indices {
@@ -671,8 +1077,13 @@ pub(crate) unsafe fn use_hint_32_avx512(a: &Poly, hint_indices: &[u8], out: &mut
     }
 }
 
+/// FIPS 204 `UseHint` for `gamma2 = (q - 1) / 88`.
+///
+/// # Safety
+/// Caller must ensure CPU supports `avx512f`, `avx512vl`, `avx512dq`, and `avx512bw`.
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw")]
 pub(crate) unsafe fn use_hint_88_avx512(a: &Poly, hint_indices: &[u8], out: &mut Poly) {
+    // SAFETY: `a` and `out` are 64-byte aligned with 256 `i32`s; `idx >> 4 < 16` for all `u8`.
     unsafe {
         let mut bits = [0u16; 16];
         for &idx in hint_indices {
@@ -704,8 +1115,12 @@ pub(crate) unsafe fn use_hint_88_avx512(a: &Poly, hint_indices: &[u8], out: &mut
 }
 
 /// Branchless constant-time norm check: returns `true` iff any `|p[i]| >= bound`.
+///
+/// # Safety
+/// Caller must ensure CPU supports `avx512f`, `avx512vl`, `avx512dq`, and `avx512bw`.
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw")]
 pub(crate) unsafe fn chknorm_avx512(p: &Poly, bound: i32) -> bool {
+    // SAFETY: `p` is 64-byte aligned with 256 `i32`s.
     unsafe {
         let b = _mm512_set1_epi32(bound);
         let mut bad = 0u16;
@@ -719,19 +1134,24 @@ pub(crate) unsafe fn chknorm_avx512(p: &Poly, bound: i32) -> bool {
 }
 
 /// AVX-512 uniform rejection sampling using `vpcompressd` (`_mm512_mask_compressstoreu_epi32`).
+///
+/// # Safety
+/// Caller must ensure CPU supports `avx512f`, `avx512vl`, `avx512dq`, and `avx512bw`.
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw")]
 pub(crate) unsafe fn rej_uniform_avx512(
     out: &mut [i32; 256],
     mut filled: usize,
     buf: &[u8],
 ) -> usize {
+    // SAFETY: Gather offsets are in `0..=45` (4-byte reads up to `pos + 49 <= pos + 52 <= len`).
+    // `scratch` has length 272, and loop enters only with `filled < 256`, so compressstore writes
+    // at most 16 elements starting at `filled <= 255` (max index 270 < 272).
     unsafe {
         let q = _mm512_set1_epi32(Q);
         let mask23 = _mm512_set1_epi32(0x7F_FFFF);
         let idx = _mm512_setr_epi32(
             0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 36, 39, 42, 45,
         );
-        // Safe scratch avoids any bounds branch on `vpcompressd` (max 255 + 16 = 271 <= 272).
         let mut scratch = [0i32; 272];
         if filled > 0 {
             scratch[..filled].copy_from_slice(&out[..filled]);
@@ -756,12 +1176,17 @@ pub(crate) unsafe fn rej_uniform_avx512(
 }
 
 /// AVX-512 bounded rejection sampling (`eta = 2`) using `vpcompressd`.
+///
+/// # Safety
+/// Caller must ensure CPU supports `avx512f`, `avx512vl`, `avx512dq`, and `avx512bw`.
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw")]
 pub(crate) unsafe fn rej_eta2_avx512(
     out: &mut [i32; 256],
     mut filled: usize,
     buf: &[u8],
 ) -> usize {
+    // SAFETY: Loop guard `pos + 8 <= len` ensures 8-byte loads stay in bounds.
+    // `filled < 256` ensures compressstore into `scratch[filled..]` writes within length 272.
     unsafe {
         let mut scratch = [0i32; 272];
         if filled > 0 {
@@ -772,13 +1197,13 @@ pub(crate) unsafe fn rej_eta2_avx512(
         let c5 = _mm512_set1_epi32(5);
         let c2 = _mm512_set1_epi32(2);
         let m0f = _mm512_set1_epi32(0x0F);
+        let shift = _mm512_setr_epi32(0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4);
 
         let mut pos = 0usize;
         let len = buf.len();
         while filled < 256 && pos + 8 <= len {
             let bytes = _mm_loadl_epi64(buf.as_ptr().add(pos).cast());
             let b32 = _mm512_cvtepu8_epi32(_mm_unpacklo_epi8(bytes, bytes)); // [b0,b0, b1,b1, ...]
-            let shift = _mm512_setr_epi32(0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4);
             let nib = _mm512_and_si512(_mm512_srlv_epi32(b32, shift), m0f);
             let good = _mm512_cmplt_epi32_mask(nib, c15);
             let q = _mm512_srai_epi32::<10>(_mm512_mullo_epi32(nib, c205));
@@ -788,22 +1213,31 @@ pub(crate) unsafe fn rej_eta2_avx512(
             filled += good.count_ones() as usize;
             pos += 8;
         }
-        if filled >= 256 {
+        let ret = if filled >= 256 {
             out.copy_from_slice(&scratch[..256]);
-            return 256;
-        }
-        out[..filled].copy_from_slice(&scratch[..filled]);
-        crate::simd::scalar::rej_eta2(out, filled, &buf[pos..])
+            256
+        } else {
+            out[..filled].copy_from_slice(&scratch[..filled]);
+            crate::simd::scalar::rej_eta2(out, filled, &buf[pos..])
+        };
+        #[cfg(feature = "zeroize")]
+        scratch.zeroize();
+        ret
     }
 }
 
 /// AVX-512 bounded rejection sampling (`eta = 4`) using `vpcompressd`.
+///
+/// # Safety
+/// Caller must ensure CPU supports `avx512f`, `avx512vl`, `avx512dq`, and `avx512bw`.
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw")]
 pub(crate) unsafe fn rej_eta4_avx512(
     out: &mut [i32; 256],
     mut filled: usize,
     buf: &[u8],
 ) -> usize {
+    // SAFETY: Loop guard `pos + 8 <= len` ensures 8-byte loads stay in bounds.
+    // `filled < 256` ensures compressstore into `scratch[filled..]` writes within length 272.
     unsafe {
         let mut scratch = [0i32; 272];
         if filled > 0 {
@@ -812,13 +1246,13 @@ pub(crate) unsafe fn rej_eta4_avx512(
         let c9 = _mm512_set1_epi32(9);
         let c4 = _mm512_set1_epi32(4);
         let m0f = _mm512_set1_epi32(0x0F);
+        let shift = _mm512_setr_epi32(0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4);
 
         let mut pos = 0usize;
         let len = buf.len();
         while filled < 256 && pos + 8 <= len {
             let bytes = _mm_loadl_epi64(buf.as_ptr().add(pos).cast());
             let b32 = _mm512_cvtepu8_epi32(_mm_unpacklo_epi8(bytes, bytes));
-            let shift = _mm512_setr_epi32(0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4);
             let nib = _mm512_and_si512(_mm512_srlv_epi32(b32, shift), m0f);
             let good = _mm512_cmplt_epi32_mask(nib, c9);
             let val = _mm512_sub_epi32(c4, nib);
@@ -826,19 +1260,61 @@ pub(crate) unsafe fn rej_eta4_avx512(
             filled += good.count_ones() as usize;
             pos += 8;
         }
-        if filled >= 256 {
+        let ret = if filled >= 256 {
             out.copy_from_slice(&scratch[..256]);
-            return 256;
+            256
+        } else {
+            out[..filled].copy_from_slice(&scratch[..filled]);
+            crate::simd::scalar::rej_eta4(out, filled, &buf[pos..])
+        };
+        #[cfg(feature = "zeroize")]
+        scratch.zeroize();
+        ret
+    }
+}
+
+/// AVX-512 `pack_z18` (256 centered coeffs -> 576 bytes, 18 bits/coeff).
+/// Constant-time, branchless, zero tail.
+///
+/// # Safety
+/// Caller must ensure CPU supports `avx512f`, `avx512vl`, `avx512dq`, and `avx512bw`,
+/// and that `out.len() == 576` (checked unconditionally via `assert_eq!`).
+#[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw")]
+pub(crate) unsafe fn pack_z18_avx512(p: &Poly, out: &mut [u8]) {
+    assert_eq!(out.len(), 576);
+    // SAFETY: `p` is 64-byte aligned with 256 `i32`s. Each of 16 iterations writes 9 `u32`s
+    // (36 bytes) at offset `i * 36` via mask `0x01FF`; max end offset is `15 * 36 + 36 = 576`.
+    unsafe {
+        let g1 = _mm512_set1_epi32(1 << 17);
+        let idx_lo = _mm512_setr_epi32(0, 1, 3, 5, 7, 8, 10, 12, 14, 0, 0, 0, 0, 0, 0, 0);
+        let shr_lo = _mm512_setr_epi32(0, 14, 10, 6, 2, 16, 12, 8, 4, 32, 32, 32, 32, 32, 32, 32);
+        let idx_mid = _mm512_setr_epi32(1, 2, 4, 6, 8, 9, 11, 13, 15, 0, 0, 0, 0, 0, 0, 0);
+        let shl_mid = _mm512_setr_epi32(18, 4, 8, 12, 16, 2, 6, 10, 14, 32, 32, 32, 32, 32, 32, 32);
+        let idx_hi = _mm512_setr_epi32(0, 3, 5, 7, 0, 10, 12, 14, 0, 0, 0, 0, 0, 0, 0, 0);
+        let shl_hi = _mm512_setr_epi32(32, 22, 26, 30, 32, 20, 24, 28, 32, 32, 32, 32, 32, 32, 32, 32);
+        let pp = p.0.as_ptr();
+        let op = out.as_mut_ptr();
+        for i in 0..16 {
+            let t = _mm512_sub_epi32(g1, _mm512_load_si512(pp.add(i * 16).cast()));
+            let lo = _mm512_srlv_epi32(_mm512_permutexvar_epi32(idx_lo, t), shr_lo);
+            let mid = _mm512_sllv_epi32(_mm512_permutexvar_epi32(idx_mid, t), shl_mid);
+            let hi = _mm512_sllv_epi32(_mm512_permutexvar_epi32(idx_hi, t), shl_hi);
+            let packed = _mm512_ternarylogic_epi32::<0xFE>(lo, mid, hi);
+            _mm512_mask_storeu_epi32(op.add(i * 36).cast(), 0x01FF, packed);
         }
-        out[..filled].copy_from_slice(&scratch[..filled]);
-        crate::simd::scalar::rej_eta4(out, filled, &buf[pos..])
     }
 }
 
 /// AVX-512 `unpack_z18` (576 bytes -> 256 centered coeffs).
+///
+/// # Safety
+/// Caller must ensure CPU supports `avx512f`, `avx512vl`, `avx512dq`, and `avx512bw`,
+/// and that `bytes.len() == 576` (checked unconditionally via `assert_eq!`).
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw")]
 pub(crate) unsafe fn unpack_z18_avx512(bytes: &[u8], out: &mut Poly) {
-    debug_assert_eq!(bytes.len(), 576);
+    assert_eq!(bytes.len(), 576);
+    // SAFETY: 15 full 16-coeff (36-byte) groups = 240 coeffs; max read at `i = 14`:
+    // `14 * 36 + 33 + 4 = 541 <= 576`. `out` is 64-byte aligned with 256 `i32`s.
     unsafe {
         let g1 = _mm512_set1_epi32(1 << 17);
         let mask = _mm512_set1_epi32(0x3_FFFF);
@@ -846,7 +1322,6 @@ pub(crate) unsafe fn unpack_z18_avx512(bytes: &[u8], out: &mut Poly) {
         let idx = _mm512_setr_epi32(0, 2, 4, 6, 9, 11, 13, 15, 18, 20, 22, 24, 27, 29, 31, 33);
         let bp = bytes.as_ptr();
         let op = out.0.as_mut_ptr();
-        // 15 full 16-coeff (36-byte) groups = 240 coeffs; max read for i=14: 14*36 + 33 + 4 = 541 <= 576.
         for i in 0..15 {
             let raw = _mm512_i32gather_epi32::<1>(idx, bp.add(i * 36).cast());
             let val = _mm512_and_si512(_mm512_srlv_epi32(raw, sh), mask);
@@ -873,10 +1348,48 @@ pub(crate) unsafe fn unpack_z18_avx512(bytes: &[u8], out: &mut Poly) {
     }
 }
 
+/// AVX-512 `pack_z20` (256 centered coeffs -> 640 bytes, 20 bits/coeff).
+/// Constant-time, branchless, zero tail.
+///
+/// # Safety
+/// Caller must ensure CPU supports `avx512f`, `avx512vl`, `avx512dq`, and `avx512bw`,
+/// and that `out.len() == 640` (checked unconditionally via `assert_eq!`).
+#[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw")]
+pub(crate) unsafe fn pack_z20_avx512(p: &Poly, out: &mut [u8]) {
+    assert_eq!(out.len(), 640);
+    // SAFETY: `p` is 64-byte aligned with 256 `i32`s. Each of 16 iterations writes 10 `u32`s
+    // (40 bytes) at offset `i * 40` via mask `0x03FF`; max end offset is `15 * 40 + 40 = 640`.
+    unsafe {
+        let g1 = _mm512_set1_epi32(1 << 19);
+        let idx_lo = _mm512_setr_epi32(0, 1, 3, 4, 6, 8, 9, 11, 12, 14, 0, 0, 0, 0, 0, 0);
+        let shr_lo = _mm512_setr_epi32(0, 12, 4, 16, 8, 0, 12, 4, 16, 8, 32, 32, 32, 32, 32, 32);
+        let idx_mid = _mm512_setr_epi32(1, 2, 4, 5, 7, 9, 10, 12, 13, 15, 0, 0, 0, 0, 0, 0);
+        let shl_mid = _mm512_setr_epi32(20, 8, 16, 4, 12, 20, 8, 16, 4, 12, 32, 32, 32, 32, 32, 32);
+        let idx_hi = _mm512_setr_epi32(0, 3, 0, 6, 0, 0, 11, 0, 14, 0, 0, 0, 0, 0, 0, 0);
+        let shl_hi = _mm512_setr_epi32(32, 28, 32, 24, 32, 32, 28, 32, 24, 32, 32, 32, 32, 32, 32, 32);
+        let pp = p.0.as_ptr();
+        let op = out.as_mut_ptr();
+        for i in 0..16 {
+            let t = _mm512_sub_epi32(g1, _mm512_load_si512(pp.add(i * 16).cast()));
+            let lo = _mm512_srlv_epi32(_mm512_permutexvar_epi32(idx_lo, t), shr_lo);
+            let mid = _mm512_sllv_epi32(_mm512_permutexvar_epi32(idx_mid, t), shl_mid);
+            let hi = _mm512_sllv_epi32(_mm512_permutexvar_epi32(idx_hi, t), shl_hi);
+            let packed = _mm512_ternarylogic_epi32::<0xFE>(lo, mid, hi);
+            _mm512_mask_storeu_epi32(op.add(i * 40).cast(), 0x03FF, packed);
+        }
+    }
+}
+
 /// AVX-512 `unpack_z20` (640 bytes -> 256 centered coeffs).
+///
+/// # Safety
+/// Caller must ensure CPU supports `avx512f`, `avx512vl`, `avx512dq`, and `avx512bw`,
+/// and that `bytes.len() == 640` (checked unconditionally via `assert_eq!`).
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw")]
 pub(crate) unsafe fn unpack_z20_avx512(bytes: &[u8], out: &mut Poly) {
-    debug_assert_eq!(bytes.len(), 640);
+    assert_eq!(bytes.len(), 640);
+    // SAFETY: 15 full 16-coeff (40-byte) groups = 240 coeffs; max read at `i = 14`:
+    // `14 * 40 + 37 + 4 = 601 <= 640`. `out` is 64-byte aligned with 256 `i32`s.
     unsafe {
         let g1 = _mm512_set1_epi32(1 << 19);
         let mask = _mm512_set1_epi32(0xF_FFFF);
@@ -884,7 +1397,6 @@ pub(crate) unsafe fn unpack_z20_avx512(bytes: &[u8], out: &mut Poly) {
         let idx = _mm512_setr_epi32(0, 2, 5, 7, 10, 12, 15, 17, 20, 22, 25, 27, 30, 32, 35, 37);
         let bp = bytes.as_ptr();
         let op = out.0.as_mut_ptr();
-        // 15 full 16-coeff (40-byte) groups = 240 coeffs; max read for i=14: 14*40 + 37 + 4 = 601 <= 640.
         for i in 0..15 {
             let raw = _mm512_i32gather_epi32::<1>(idx, bp.add(i * 40).cast());
             let val = _mm512_and_si512(_mm512_srlv_epi32(raw, sh), mask);
@@ -913,26 +1425,24 @@ pub(crate) unsafe fn unpack_z20_avx512(bytes: &[u8], out: &mut Poly) {
 }
 
 /// AVX-512 `pack_w1_4` (4 bits/coeff -> 128 bytes).
+///
+/// # Safety
+/// Caller must ensure CPU supports `avx512f`, `avx512vl`, `avx512dq`, and `avx512bw`,
+/// and that `out.len() == 128` (checked unconditionally via `assert_eq!`).
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw")]
 pub(crate) unsafe fn pack_w1_4_avx512(p: &Poly, out: &mut [u8]) {
-    debug_assert_eq!(out.len(), 128);
+    assert_eq!(out.len(), 128);
+    // SAFETY: `p` is 64-byte aligned with 256 `i32`s; stores write 16 bytes at `i / 2` for
+    // `i in (0..256).step_by(32)`, max end offset `112 + 16 = 128`.
     unsafe {
         let ptr = p.0.as_ptr();
-        let shift_ev = _mm512_set1_epi32(0);
-        let _ = shift_ev;
+        let ev_idx = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+        let od_idx = _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
         for i in (0..256).step_by(32) {
             let lo = _mm512_load_si512(ptr.add(i).cast()); // 16 coeffs
             let hi = _mm512_load_si512(ptr.add(i + 16).cast()); // 16 coeffs
-            let ev = _mm512_permutex2var_epi32(
-                lo,
-                _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30),
-                hi,
-            );
-            let od = _mm512_permutex2var_epi32(
-                lo,
-                _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31),
-                hi,
-            );
+            let ev = _mm512_permutex2var_epi32(lo, ev_idx, hi);
+            let od = _mm512_permutex2var_epi32(lo, od_idx, hi);
             let packed32 = _mm512_or_si512(ev, _mm512_slli_epi32::<4>(od));
             _mm_storeu_si128(
                 out.as_mut_ptr().add(i / 2).cast(),
@@ -942,17 +1452,58 @@ pub(crate) unsafe fn pack_w1_4_avx512(p: &Poly, out: &mut [u8]) {
     }
 }
 
+/// AVX-512 `pack_w1_6` (6 bits/coeff -> 192 bytes). Zero tail.
+///
+/// # Safety
+/// Caller must ensure CPU supports `avx512f`, `avx512vl`, `avx512dq`, and `avx512bw`,
+/// and that `out.len() == 192` (checked unconditionally via `assert_eq!`).
+#[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw")]
+pub(crate) unsafe fn pack_w1_6_avx512(p: &Poly, out: &mut [u8]) {
+    assert_eq!(out.len(), 192);
+    // SAFETY: `p` is 64-byte aligned with 256 `i32`s. Each of 4 iterations reads 64 coeffs
+    // (`4 * 16`) and writes 12 `u32`s (48 bytes) via mask `0x0FFF`; max end offset `3 * 48 + 48 = 192`.
+    unsafe {
+        let m1 = _mm512_set1_epi16(0x4001u16 as i16); // [1, 64]
+        let m2 = _mm512_set1_epi32(0x1000_0001u32 as i32); // [1, 4096]
+        let lo_idx = _mm512_setr_epi32(0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 0, 0, 0, 0);
+        let lo_shr = _mm512_setr_epi32(0, 8, 16, 0, 8, 16, 0, 8, 16, 0, 8, 16, 32, 32, 32, 32);
+        let hi_idx = _mm512_setr_epi32(1, 2, 3, 5, 6, 7, 9, 10, 11, 13, 14, 15, 0, 0, 0, 0);
+        let hi_shl = _mm512_setr_epi32(24, 16, 8, 24, 16, 8, 24, 16, 8, 24, 16, 8, 32, 32, 32, 32);
+        let pp = p.0.as_ptr();
+        let op = out.as_mut_ptr();
+        for i in 0..4 {
+            let b0 = _mm512_cvtepi32_epi8(_mm512_load_si512(pp.add(i * 64).cast()));
+            let b1 = _mm512_cvtepi32_epi8(_mm512_load_si512(pp.add(i * 64 + 16).cast()));
+            let b2 = _mm512_cvtepi32_epi8(_mm512_load_si512(pp.add(i * 64 + 32).cast()));
+            let b3 = _mm512_cvtepi32_epi8(_mm512_load_si512(pp.add(i * 64 + 48).cast()));
+            let y01 = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(b0), b1);
+            let y23 = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(b2), b3);
+            let z = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(y01), y23);
+            let w16 = _mm512_maddubs_epi16(z, m1);
+            let w32 = _mm512_madd_epi16(w16, m2);
+            let lo = _mm512_srlv_epi32(_mm512_permutexvar_epi32(lo_idx, w32), lo_shr);
+            let hi = _mm512_sllv_epi32(_mm512_permutexvar_epi32(hi_idx, w32), hi_shl);
+            _mm512_mask_storeu_epi32(op.add(i * 48).cast(), 0x0FFF, _mm512_or_si512(lo, hi));
+        }
+    }
+}
+
 /// AVX-512 `unpack_t1_shiftl13` (320 bytes -> 256 coeffs shifted left by 13).
+///
+/// # Safety
+/// Caller must ensure CPU supports `avx512f`, `avx512vl`, `avx512dq`, and `avx512bw`,
+/// and that `bytes.len() == 320` (checked unconditionally via `assert_eq!`).
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw")]
 pub(crate) unsafe fn unpack_t1_shiftl13_avx512(bytes: &[u8], out: &mut Poly) {
-    debug_assert_eq!(bytes.len(), 320);
+    assert_eq!(bytes.len(), 320);
+    // SAFETY: 15 full 16-coeff (20-byte) groups = 240 coeffs; max read at `i = 14`:
+    // `14 * 20 + 18 + 4 = 302 <= 320`. `out` is 64-byte aligned with 256 `i32`s.
     unsafe {
         let mask10 = _mm512_set1_epi32(0x3FF);
         let sh = _mm512_setr_epi32(0, 2, 4, 6, 0, 2, 4, 6, 0, 2, 4, 6, 0, 2, 4, 6);
         let idx = _mm512_setr_epi32(0, 1, 2, 3, 5, 6, 7, 8, 10, 11, 12, 13, 15, 16, 17, 18);
         let bp = bytes.as_ptr();
         let op = out.0.as_mut_ptr();
-        // 15 full 16-coeff (20-byte) groups = 240 coeffs; max read: 14*20 + 18 + 4 = 302 <= 320.
         for i in 0..15 {
             let raw = _mm512_i32gather_epi32::<1>(idx, bp.add(i * 20).cast());
             let val = _mm512_and_si512(_mm512_srlv_epi32(raw, sh), mask10);

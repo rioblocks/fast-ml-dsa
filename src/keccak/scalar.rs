@@ -1,4 +1,7 @@
 //! Fast pure-Rust scalar Keccak-f[1600] and SHAKE128/SHAKE256 sponge states.
+//!
+//! Uses XKCP 6-lane complementing (`{abe, abi, ago, aki, ami, asa}`) to cut NOT operations
+//! from 25 down to 5 per round (100% safe Rust).
 
 #[cfg(feature = "zeroize")]
 use zeroize::Zeroize;
@@ -34,220 +37,208 @@ pub(crate) const RC: [u64; 24] = [
     0x8000_0000_8000_8008,
 ];
 
-/// Keccak-f[1600] 24-round scalar permutation (register-resident, 2-round unrolled).
+/// Keccak-f[1600] 24-round scalar permutation (lane-complemented, 2-round unrolled).
+///
+/// Maintained complement mask: `{abe, abi, ago, aki, ami, asa}` (indices `1, 2, 8, 12, 17, 20`),
+/// reducing per-round inversions from 25 down to 5 with zero `unsafe` code.
 #[inline]
 pub(crate) fn keccak_f1600_x1(state: &mut [u64; 25]) {
     let mut aba = state[0];
-    let mut abe = state[1];
-    let mut abi = state[2];
+    let mut abe = !state[1];
+    let mut abi = !state[2];
     let mut abo = state[3];
     let mut abu = state[4];
     let mut aga = state[5];
     let mut age = state[6];
     let mut agi = state[7];
-    let mut ago = state[8];
+    let mut ago = !state[8];
     let mut agu = state[9];
     let mut aka = state[10];
     let mut ake = state[11];
-    let mut aki = state[12];
+    let mut aki = !state[12];
     let mut ako = state[13];
     let mut aku = state[14];
     let mut ama = state[15];
     let mut ame = state[16];
-    let mut ami = state[17];
+    let mut ami = !state[17];
     let mut amo = state[18];
     let mut amu = state[19];
-    let mut asa = state[20];
+    let mut asa = !state[20];
     let mut ase = state[21];
     let mut asi = state[22];
     let mut aso = state[23];
     let mut asu = state[24];
 
     for round in (0..24).step_by(2) {
-        // Round 0
-        let mut bca = aba ^ aga ^ aka ^ ama ^ asa;
-        let mut bce = abe ^ age ^ ake ^ ame ^ ase;
-        let mut bci = abi ^ agi ^ aki ^ ami ^ asi;
-        let mut bco = abo ^ ago ^ ako ^ amo ^ aso;
-        let mut bcu = abu ^ agu ^ aku ^ amu ^ asu;
+        // Round 0 (5 NOTs total).
+        let bca = aba ^ aga ^ aka ^ ama ^ asa;
+        let bce = abe ^ age ^ ake ^ ame ^ ase;
+        let bci = abi ^ agi ^ aki ^ ami ^ asi;
+        let bco = abo ^ ago ^ ako ^ amo ^ aso;
+        let bcu = abu ^ agu ^ aku ^ amu ^ asu;
 
-        let mut da = bcu ^ bce.rotate_left(1);
-        let mut de = bca ^ bci.rotate_left(1);
-        let mut di = bce ^ bco.rotate_left(1);
-        let mut do_ = bci ^ bcu.rotate_left(1);
-        let mut du = bco ^ bca.rotate_left(1);
+        let da = bcu ^ bce.rotate_left(1);
+        let de = bca ^ bci.rotate_left(1);
+        let di = bce ^ bco.rotate_left(1);
+        let do_ = bci ^ bcu.rotate_left(1);
+        let du = bco ^ bca.rotate_left(1);
 
-        aba ^= da;
-        bca = aba;
-        age ^= de;
-        let bce2 = age.rotate_left(44);
-        aki ^= di;
-        let bci2 = aki.rotate_left(43);
-        amo ^= do_;
-        let bco2 = amo.rotate_left(21);
-        asu ^= du;
-        let bcu2 = asu.rotate_left(14);
-        let eba = bca ^ (!bce2 & bci2) ^ RC[round];
-        let ebe = bce2 ^ (!bci2 & bco2);
-        let ebi = bci2 ^ (!bco2 & bcu2);
-        let ebo = bco2 ^ (!bcu2 & bca);
-        let ebu = bcu2 ^ (!bca & bce2);
+        // Row b: p = (1, 0, 1, 1, 0) -> q = (0, 1, 1, 0, 0)
+        let t0 = aba ^ da;
+        let t1 = (age ^ de).rotate_left(44);
+        let t2 = (aki ^ di).rotate_left(43);
+        let t3 = (amo ^ do_).rotate_left(21);
+        let t4 = (asu ^ du).rotate_left(14);
+        let eba = t0 ^ (t1 | t2) ^ RC[round];
+        let ebe = t1 ^ (t3 | !t2);
+        let ebi = t2 ^ (t3 & t4);
+        let ebo = t3 ^ (t4 | t0);
+        let ebu = t4 ^ (t0 & t1);
 
-        abo ^= do_;
-        bca = abo.rotate_left(28);
-        agu ^= du;
-        let bce2 = agu.rotate_left(20);
-        aka ^= da;
-        let bci2 = aka.rotate_left(3);
-        ame ^= de;
-        let bco2 = ame.rotate_left(45);
-        asi ^= di;
-        let bcu2 = asi.rotate_left(61);
-        let ega = bca ^ (!bce2 & bci2);
-        let ege = bce2 ^ (!bci2 & bco2);
-        let egi = bci2 ^ (!bco2 & bcu2);
-        let ego = bco2 ^ (!bcu2 & bca);
-        let egu = bcu2 ^ (!bca & bce2);
+        // Row g: p = (1, 0, 1, 0, 0) -> q = (0, 0, 0, 1, 0)
+        let t0 = (abo ^ do_).rotate_left(28);
+        let t1 = (agu ^ du).rotate_left(20);
+        let t2 = (aka ^ da).rotate_left(3);
+        let t3 = (ame ^ de).rotate_left(45);
+        let t4 = (asi ^ di).rotate_left(61);
+        let ega = t0 ^ (t1 | t2);
+        let ege = t1 ^ (t2 & t3);
+        let egi = t2 ^ (t3 | !t4);
+        let ego = t3 ^ (t4 | t0);
+        let egu = t4 ^ (t0 & t1);
 
-        abe ^= de;
-        bca = abe.rotate_left(1);
-        agi ^= di;
-        let bce2 = agi.rotate_left(6);
-        ako ^= do_;
-        let bci2 = ako.rotate_left(25);
-        amu ^= du;
-        let bco2 = amu.rotate_left(8);
-        asa ^= da;
-        let bcu2 = asa.rotate_left(18);
-        let eka = bca ^ (!bce2 & bci2);
-        let eke = bce2 ^ (!bci2 & bco2);
-        let eki = bci2 ^ (!bco2 & bcu2);
-        let eko = bco2 ^ (!bcu2 & bca);
-        let eku = bcu2 ^ (!bca & bce2);
+        // Row k: p = (1, 0, 1, 0, 0) -> q = (0, 0, 1, 0, 0)
+        let t0 = (abe ^ de).rotate_left(1);
+        let t1 = (agi ^ di).rotate_left(6);
+        let t2 = (ako ^ do_).rotate_left(25);
+        let t3 = (amu ^ du).rotate_left(8);
+        let t4 = (asa ^ da).rotate_left(18);
+        let nt3 = !t3;
+        let eka = t0 ^ (t1 | t2);
+        let eke = t1 ^ (t2 & t3);
+        let eki = t2 ^ (nt3 & t4);
+        let eko = nt3 ^ (t4 | t0);
+        let eku = t4 ^ (t0 & t1);
 
-        abu ^= du;
-        bca = abu.rotate_left(27);
-        aga ^= da;
-        let bce2 = aga.rotate_left(36);
-        ake ^= de;
-        let bci2 = ake.rotate_left(10);
-        ami ^= di;
-        let bco2 = ami.rotate_left(15);
-        aso ^= do_;
-        let bcu2 = aso.rotate_left(56);
-        let ema = bca ^ (!bce2 & bci2);
-        let eme = bce2 ^ (!bci2 & bco2);
-        let emi = bci2 ^ (!bco2 & bcu2);
-        let emo = bco2 ^ (!bcu2 & bca);
-        let emu = bcu2 ^ (!bca & bce2);
+        // Row m: p = (0, 1, 0, 1, 1) -> q = (0, 0, 1, 0, 0)
+        let t0 = (abu ^ du).rotate_left(27);
+        let t1 = (aga ^ da).rotate_left(36);
+        let t2 = (ake ^ de).rotate_left(10);
+        let t3 = (ami ^ di).rotate_left(15);
+        let t4 = (aso ^ do_).rotate_left(56);
+        let nt3 = !t3;
+        let ema = t0 ^ (t1 & t2);
+        let eme = t1 ^ (t2 | t3);
+        let emi = t2 ^ (nt3 | t4);
+        let emo = nt3 ^ (t4 & t0);
+        let emu = t4 ^ (t0 | t1);
 
-        abi ^= di;
-        bca = abi.rotate_left(62);
-        ago ^= do_;
-        let bce2 = ago.rotate_left(55);
-        aku ^= du;
-        let bci2 = aku.rotate_left(39);
-        ama ^= da;
-        let bco2 = ama.rotate_left(41);
-        ase ^= de;
-        let bcu2 = ase.rotate_left(2);
-        let esa = bca ^ (!bce2 & bci2);
-        let ese = bce2 ^ (!bci2 & bco2);
-        let esi = bci2 ^ (!bco2 & bcu2);
-        let eso = bco2 ^ (!bcu2 & bca);
-        let esu = bcu2 ^ (!bca & bce2);
+        // Row s: p = (1, 0, 0, 1, 0) -> q = (1, 0, 0, 0, 0)
+        let t0 = (abi ^ di).rotate_left(62);
+        let t1 = (ago ^ do_).rotate_left(55);
+        let t2 = (aku ^ du).rotate_left(39);
+        let t3 = (ama ^ da).rotate_left(41);
+        let t4 = (ase ^ de).rotate_left(2);
+        let nt1 = !t1;
+        let esa = t0 ^ (nt1 & t2);
+        let ese = nt1 ^ (t2 | t3);
+        let esi = t2 ^ (t3 & t4);
+        let eso = t3 ^ (t4 | t0);
+        let esu = t4 ^ (t0 & t1);
 
-        // Round 1
-        bca = eba ^ ega ^ eka ^ ema ^ esa;
-        bce = ebe ^ ege ^ eke ^ eme ^ ese;
-        bci = ebi ^ egi ^ eki ^ emi ^ esi;
-        bco = ebo ^ ego ^ eko ^ emo ^ eso;
-        bcu = ebu ^ egu ^ eku ^ emu ^ esu;
+        // Round 1 (5 NOTs total).
+        let bca = eba ^ ega ^ eka ^ ema ^ esa;
+        let bce = ebe ^ ege ^ eke ^ eme ^ ese;
+        let bci = ebi ^ egi ^ eki ^ emi ^ esi;
+        let bco = ebo ^ ego ^ eko ^ emo ^ eso;
+        let bcu = ebu ^ egu ^ eku ^ emu ^ esu;
 
-        da = bcu ^ bce.rotate_left(1);
-        de = bca ^ bci.rotate_left(1);
-        di = bce ^ bco.rotate_left(1);
-        do_ = bci ^ bcu.rotate_left(1);
-        du = bco ^ bca.rotate_left(1);
+        let da = bcu ^ bce.rotate_left(1);
+        let de = bca ^ bci.rotate_left(1);
+        let di = bce ^ bco.rotate_left(1);
+        let do_ = bci ^ bcu.rotate_left(1);
+        let du = bco ^ bca.rotate_left(1);
 
-        let eba2 = eba ^ da;
-        bca = eba2;
-        let bce2 = (ege ^ de).rotate_left(44);
-        let bci2 = (eki ^ di).rotate_left(43);
-        let bco2 = (emo ^ do_).rotate_left(21);
-        let bcu2 = (esu ^ du).rotate_left(14);
-        aba = bca ^ (!bce2 & bci2) ^ RC[round + 1];
-        abe = bce2 ^ (!bci2 & bco2);
-        abi = bci2 ^ (!bco2 & bcu2);
-        abo = bco2 ^ (!bcu2 & bca);
-        abu = bcu2 ^ (!bca & bce2);
+        let t0 = eba ^ da;
+        let t1 = (ege ^ de).rotate_left(44);
+        let t2 = (eki ^ di).rotate_left(43);
+        let t3 = (emo ^ do_).rotate_left(21);
+        let t4 = (esu ^ du).rotate_left(14);
+        aba = t0 ^ (t1 | t2) ^ RC[round + 1];
+        abe = t1 ^ (t3 | !t2);
+        abi = t2 ^ (t3 & t4);
+        abo = t3 ^ (t4 | t0);
+        abu = t4 ^ (t0 & t1);
 
-        bca = (ebo ^ do_).rotate_left(28);
-        let bce2 = (egu ^ du).rotate_left(20);
-        let bci2 = (eka ^ da).rotate_left(3);
-        let bco2 = (eme ^ de).rotate_left(45);
-        let bcu2 = (esi ^ di).rotate_left(61);
-        aga = bca ^ (!bce2 & bci2);
-        age = bce2 ^ (!bci2 & bco2);
-        agi = bci2 ^ (!bco2 & bcu2);
-        ago = bco2 ^ (!bcu2 & bca);
-        agu = bcu2 ^ (!bca & bce2);
+        let t0 = (ebo ^ do_).rotate_left(28);
+        let t1 = (egu ^ du).rotate_left(20);
+        let t2 = (eka ^ da).rotate_left(3);
+        let t3 = (eme ^ de).rotate_left(45);
+        let t4 = (esi ^ di).rotate_left(61);
+        aga = t0 ^ (t1 | t2);
+        age = t1 ^ (t2 & t3);
+        agi = t2 ^ (t3 | !t4);
+        ago = t3 ^ (t4 | t0);
+        agu = t4 ^ (t0 & t1);
 
-        bca = (ebe ^ de).rotate_left(1);
-        let bce2 = (egi ^ di).rotate_left(6);
-        let bci2 = (eko ^ do_).rotate_left(25);
-        let bco2 = (emu ^ du).rotate_left(8);
-        let bcu2 = (esa ^ da).rotate_left(18);
-        aka = bca ^ (!bce2 & bci2);
-        ake = bce2 ^ (!bci2 & bco2);
-        aki = bci2 ^ (!bco2 & bcu2);
-        ako = bco2 ^ (!bcu2 & bca);
-        aku = bcu2 ^ (!bca & bce2);
+        let t0 = (ebe ^ de).rotate_left(1);
+        let t1 = (egi ^ di).rotate_left(6);
+        let t2 = (eko ^ do_).rotate_left(25);
+        let t3 = (emu ^ du).rotate_left(8);
+        let t4 = (esa ^ da).rotate_left(18);
+        let nt3 = !t3;
+        aka = t0 ^ (t1 | t2);
+        ake = t1 ^ (t2 & t3);
+        aki = t2 ^ (nt3 & t4);
+        ako = nt3 ^ (t4 | t0);
+        aku = t4 ^ (t0 & t1);
 
-        bca = (ebu ^ du).rotate_left(27);
-        let bce2 = (ega ^ da).rotate_left(36);
-        let bci2 = (eke ^ de).rotate_left(10);
-        let bco2 = (emi ^ di).rotate_left(15);
-        let bcu2 = (eso ^ do_).rotate_left(56);
-        ama = bca ^ (!bce2 & bci2);
-        ame = bce2 ^ (!bci2 & bco2);
-        ami = bci2 ^ (!bco2 & bcu2);
-        amo = bco2 ^ (!bcu2 & bca);
-        amu = bcu2 ^ (!bca & bce2);
+        let t0 = (ebu ^ du).rotate_left(27);
+        let t1 = (ega ^ da).rotate_left(36);
+        let t2 = (eke ^ de).rotate_left(10);
+        let t3 = (emi ^ di).rotate_left(15);
+        let t4 = (eso ^ do_).rotate_left(56);
+        let nt3 = !t3;
+        ama = t0 ^ (t1 & t2);
+        ame = t1 ^ (t2 | t3);
+        ami = t2 ^ (nt3 | t4);
+        amo = nt3 ^ (t4 & t0);
+        amu = t4 ^ (t0 | t1);
 
-        bca = (ebi ^ di).rotate_left(62);
-        let bce2 = (ego ^ do_).rotate_left(55);
-        let bci2 = (eku ^ du).rotate_left(39);
-        let bco2 = (ema ^ da).rotate_left(41);
-        let bcu2 = (ese ^ de).rotate_left(2);
-        asa = bca ^ (!bce2 & bci2);
-        ase = bce2 ^ (!bci2 & bco2);
-        asi = bci2 ^ (!bco2 & bcu2);
-        aso = bco2 ^ (!bcu2 & bca);
-        asu = bcu2 ^ (!bca & bce2);
+        let t0 = (ebi ^ di).rotate_left(62);
+        let t1 = (ego ^ do_).rotate_left(55);
+        let t2 = (eku ^ du).rotate_left(39);
+        let t3 = (ema ^ da).rotate_left(41);
+        let t4 = (ese ^ de).rotate_left(2);
+        let nt1 = !t1;
+        asa = t0 ^ (nt1 & t2);
+        ase = nt1 ^ (t2 | t3);
+        asi = t2 ^ (t3 & t4);
+        aso = t3 ^ (t4 | t0);
+        asu = t4 ^ (t0 & t1);
     }
 
     state[0] = aba;
-    state[1] = abe;
-    state[2] = abi;
+    state[1] = !abe;
+    state[2] = !abi;
     state[3] = abo;
     state[4] = abu;
     state[5] = aga;
     state[6] = age;
     state[7] = agi;
-    state[8] = ago;
+    state[8] = !ago;
     state[9] = agu;
     state[10] = aka;
     state[11] = ake;
-    state[12] = aki;
+    state[12] = !aki;
     state[13] = ako;
     state[14] = aku;
     state[15] = ama;
     state[16] = ame;
-    state[17] = ami;
+    state[17] = !ami;
     state[18] = amo;
     state[19] = amu;
-    state[20] = asa;
+    state[20] = !asa;
     state[21] = ase;
     state[22] = asi;
     state[23] = aso;
@@ -271,6 +262,24 @@ impl<const RATE: usize> Default for ShakeState<RATE> {
     }
 }
 
+#[inline(always)]
+fn xor_block_words<const RATE: usize>(s: &mut [u64; 25], block: &[u8]) {
+    let words = RATE / 8;
+    for (dst, chunk) in s[..words].iter_mut().zip(block.chunks_exact(8)) {
+        let mut buf = [0u8; 8];
+        buf.copy_from_slice(chunk);
+        *dst ^= u64::from_le_bytes(buf);
+    }
+}
+
+#[inline(always)]
+fn store_block_words<const RATE: usize>(s: &[u64; 25], out: &mut [u8]) {
+    let words = RATE / 8;
+    for (&src, chunk) in s[..words].iter().zip(out.chunks_exact_mut(8)) {
+        chunk.copy_from_slice(&src.to_le_bytes());
+    }
+}
+
 impl<const RATE: usize> ShakeState<RATE> {
     #[inline(always)]
     pub(crate) const fn new() -> Self {
@@ -284,16 +293,29 @@ impl<const RATE: usize> ShakeState<RATE> {
     /// Absorb `data` into the sponge (call only before `finalize`).
     #[inline]
     pub(crate) fn absorb(&mut self, mut data: &[u8]) {
-        // Fill partial word/block if pos != 0
+        // Fill partial block if pos != 0 using word-wise XOR once 8-byte aligned.
         if self.pos > 0 {
             let take = data.len().min(RATE - self.pos);
-            let mut idx = 0usize;
-            while idx < take {
-                let p = self.pos + idx;
-                self.s[p / 8] ^= (data[idx] as u64) << ((p % 8) * 8);
-                idx += 1;
+            let (mut p, rest) = (self.pos, &data[..take]);
+            let mut off = 0usize;
+            while off < take && (p & 7) != 0 {
+                self.s[p / 8] ^= (rest[off] as u64) << ((p & 7) * 8);
+                p += 1;
+                off += 1;
             }
-            self.pos += take;
+            while off + 8 <= take {
+                let mut buf = [0u8; 8];
+                buf.copy_from_slice(&rest[off..off + 8]);
+                self.s[p / 8] ^= u64::from_le_bytes(buf);
+                p += 8;
+                off += 8;
+            }
+            while off < take {
+                self.s[p / 8] ^= (rest[off] as u64) << ((p & 7) * 8);
+                p += 1;
+                off += 1;
+            }
+            self.pos = p;
             data = &data[take..];
             if self.pos == RATE {
                 keccak_f1600_x1(&mut self.s);
@@ -301,46 +323,31 @@ impl<const RATE: usize> ShakeState<RATE> {
             }
         }
 
-        // Full rate blocks
+        // Full rate blocks.
         while data.len() >= RATE {
             let (block, rest) = data.split_at(RATE);
-            let words = RATE / 8;
-            for i in 0..words {
-                let w = u64::from_le_bytes([
-                    block[8 * i],
-                    block[8 * i + 1],
-                    block[8 * i + 2],
-                    block[8 * i + 3],
-                    block[8 * i + 4],
-                    block[8 * i + 5],
-                    block[8 * i + 6],
-                    block[8 * i + 7],
-                ]);
-                self.s[i] ^= w;
-            }
+            xor_block_words::<RATE>(&mut self.s, block);
             keccak_f1600_x1(&mut self.s);
             data = rest;
         }
 
-        // Remainder
+        // Remainder (word-wise + tail bytes).
         if !data.is_empty() {
-            let full_words = data.len() / 8;
-            for i in 0..full_words {
-                let w = u64::from_le_bytes([
-                    data[8 * i],
-                    data[8 * i + 1],
-                    data[8 * i + 2],
-                    data[8 * i + 3],
-                    data[8 * i + 4],
-                    data[8 * i + 5],
-                    data[8 * i + 6],
-                    data[8 * i + 7],
-                ]);
-                self.s[i] ^= w;
+            let mut iter = data.chunks_exact(8);
+            let mut w = 0usize;
+            for chunk in &mut iter {
+                let mut buf = [0u8; 8];
+                buf.copy_from_slice(chunk);
+                self.s[w] ^= u64::from_le_bytes(buf);
+                w += 1;
             }
-            let tail_start = full_words * 8;
-            for (j, &b) in data[tail_start..].iter().enumerate() {
-                self.s[full_words] ^= (b as u64) << (j * 8);
+            let tail = iter.remainder();
+            if !tail.is_empty() {
+                let mut word = 0u64;
+                for (j, &b) in tail.iter().enumerate() {
+                    word |= (b as u64) << (j * 8);
+                }
+                self.s[w] ^= word;
             }
             self.pos = data.len();
         }
@@ -349,7 +356,7 @@ impl<const RATE: usize> ShakeState<RATE> {
     /// Apply SHAKE domain separator (`0x1F`) and final `0x80` bit, and permute.
     #[inline]
     pub(crate) fn finalize(&mut self) {
-        self.s[self.pos / 8] ^= 0x1Fu64 << ((self.pos % 8) * 8);
+        self.s[self.pos / 8] ^= 0x1Fu64 << ((self.pos & 7) * 8);
         self.s[RATE / 8 - 1] ^= 1u64 << 63;
         keccak_f1600_x1(&mut self.s);
         self.pos = 0;
@@ -360,14 +367,26 @@ impl<const RATE: usize> ShakeState<RATE> {
     pub(crate) fn squeeze(&mut self, mut out: &mut [u8]) {
         if self.pos > 0 {
             let take = out.len().min(RATE - self.pos);
-            let mut idx = 0usize;
-            while idx < take {
-                let p = self.pos + idx;
-                out[idx] = (self.s[p / 8] >> ((p % 8) * 8)) as u8;
-                idx += 1;
+            let (head, tail) = out.split_at_mut(take);
+            let mut p = self.pos;
+            let mut off = 0usize;
+            while off < take && (p & 7) != 0 {
+                head[off] = (self.s[p / 8] >> ((p & 7) * 8)) as u8;
+                p += 1;
+                off += 1;
             }
-            self.pos += take;
-            out = &mut out[take..];
+            while off + 8 <= take {
+                head[off..off + 8].copy_from_slice(&self.s[p / 8].to_le_bytes());
+                p += 8;
+                off += 8;
+            }
+            while off < take {
+                head[off] = (self.s[p / 8] >> ((p & 7) * 8)) as u8;
+                p += 1;
+                off += 1;
+            }
+            self.pos = p;
+            out = tail;
             if self.pos == RATE && !out.is_empty() {
                 keccak_f1600_x1(&mut self.s);
                 self.pos = 0;
@@ -376,10 +395,7 @@ impl<const RATE: usize> ShakeState<RATE> {
 
         while out.len() >= RATE {
             let (block, rest) = out.split_at_mut(RATE);
-            let words = RATE / 8;
-            for i in 0..words {
-                block[8 * i..8 * i + 8].copy_from_slice(&self.s[i].to_le_bytes());
-            }
+            store_block_words::<RATE>(&self.s, block);
             out = rest;
             if !out.is_empty() {
                 keccak_f1600_x1(&mut self.s);
@@ -393,15 +409,16 @@ impl<const RATE: usize> ShakeState<RATE> {
                 keccak_f1600_x1(&mut self.s);
                 self.pos = 0;
             }
-            let full_words = out.len() / 8;
-            for i in 0..full_words {
-                out[8 * i..8 * i + 8].copy_from_slice(&self.s[i].to_le_bytes());
+            let mut iter = out.chunks_exact_mut(8);
+            let mut w = 0usize;
+            for chunk in &mut iter {
+                chunk.copy_from_slice(&self.s[w].to_le_bytes());
+                w += 1;
             }
-            let tail_start = full_words * 8;
-            if tail_start < out.len() {
-                let bytes = self.s[full_words].to_le_bytes();
-                let rem = out.len() - tail_start;
-                out[tail_start..].copy_from_slice(&bytes[..rem]);
+            let rem = iter.into_remainder();
+            if !rem.is_empty() {
+                let bytes = self.s[w].to_le_bytes();
+                rem.copy_from_slice(&bytes[..rem.len()]);
             }
             self.pos = out.len();
         }
@@ -411,10 +428,7 @@ impl<const RATE: usize> ShakeState<RATE> {
     #[inline]
     pub(crate) fn squeeze_block(&mut self, out: &mut [u8; RATE]) {
         debug_assert_eq!(self.pos, 0);
-        let words = RATE / 8;
-        for i in 0..words {
-            out[8 * i..8 * i + 8].copy_from_slice(&self.s[i].to_le_bytes());
-        }
+        store_block_words::<RATE>(&self.s, out);
         keccak_f1600_x1(&mut self.s);
     }
 }
@@ -437,26 +451,19 @@ pub(crate) fn shake128_34_squeeze_blocks<const BLOCKS: usize>(
 ) -> Shake128State {
     debug_assert_eq!(out.len(), BLOCKS * SHAKE128_RATE);
     let mut st = Shake128State::new();
-    for i in 0..4 {
-        st.s[i] = u64::from_le_bytes([
-            rho[8 * i],
-            rho[8 * i + 1],
-            rho[8 * i + 2],
-            rho[8 * i + 3],
-            rho[8 * i + 4],
-            rho[8 * i + 5],
-            rho[8 * i + 6],
-            rho[8 * i + 7],
-        ]);
+    for (dst, chunk) in st.s[..4].iter_mut().zip(rho.chunks_exact(8)) {
+        let mut buf = [0u8; 8];
+        buf.copy_from_slice(chunk);
+        *dst = u64::from_le_bytes(buf);
     }
     st.s[4] = (s as u64) | ((r as u64) << 8) | (0x1Fu64 << 16);
     st.s[SHAKE128_RATE / 8 - 1] = 1u64 << 63;
     keccak_f1600_x1(&mut st.s);
     for b in 0..BLOCKS {
-        let base = b * SHAKE128_RATE;
-        for i in 0..(SHAKE128_RATE / 8) {
-            out[base + 8 * i..base + 8 * i + 8].copy_from_slice(&st.s[i].to_le_bytes());
-        }
+        store_block_words::<SHAKE128_RATE>(
+            &st.s,
+            &mut out[b * SHAKE128_RATE..(b + 1) * SHAKE128_RATE],
+        );
         keccak_f1600_x1(&mut st.s);
     }
     st.pos = 0;
@@ -472,26 +479,19 @@ pub(crate) fn shake256_66_squeeze_blocks<const BLOCKS: usize>(
 ) -> Shake256State {
     debug_assert_eq!(out.len(), BLOCKS * SHAKE256_RATE);
     let mut st = Shake256State::new();
-    for i in 0..8 {
-        st.s[i] = u64::from_le_bytes([
-            rhop[8 * i],
-            rhop[8 * i + 1],
-            rhop[8 * i + 2],
-            rhop[8 * i + 3],
-            rhop[8 * i + 4],
-            rhop[8 * i + 5],
-            rhop[8 * i + 6],
-            rhop[8 * i + 7],
-        ]);
+    for (dst, chunk) in st.s[..8].iter_mut().zip(rhop.chunks_exact(8)) {
+        let mut buf = [0u8; 8];
+        buf.copy_from_slice(chunk);
+        *dst = u64::from_le_bytes(buf);
     }
     st.s[8] = (nonce as u64) | (0x1Fu64 << 16);
     st.s[SHAKE256_RATE / 8 - 1] = 1u64 << 63;
     keccak_f1600_x1(&mut st.s);
     for b in 0..BLOCKS {
-        let base = b * SHAKE256_RATE;
-        for i in 0..(SHAKE256_RATE / 8) {
-            out[base + 8 * i..base + 8 * i + 8].copy_from_slice(&st.s[i].to_le_bytes());
-        }
+        store_block_words::<SHAKE256_RATE>(
+            &st.s,
+            &mut out[b * SHAKE256_RATE..(b + 1) * SHAKE256_RATE],
+        );
         keccak_f1600_x1(&mut st.s);
     }
     st.pos = 0;
