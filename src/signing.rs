@@ -118,27 +118,6 @@ impl<P: MlDsaParams> Drop for SignScratch<P> {
     }
 }
 
-#[cfg(feature = "zeroize")]
-pub(crate) const KEYGEN_SCRUB_BYTES: usize = 24 * 1024;
-
-#[cfg(feature = "zeroize")]
-const IMPORT_SCRUB_BYTES: usize = 16 * 1024;
-
-#[cfg(feature = "zeroize")]
-const SIGN_SCRUB_BYTES: usize = 48 * 1024;
-
-/// Best-effort dead-stack scrubber (pure safe Rust, zero `unsafe`).
-///
-/// Runs in a sibling frame after a `#[inline(never)]` inner routine returns,
-/// wiping leftover temporary frames up to `N` bytes below the caller frame.
-#[cfg(feature = "zeroize")]
-#[inline(never)]
-pub(crate) fn scrub_stack<const N: usize>() {
-    let mut buf = [0u8; N];
-    buf.zeroize();
-    core::hint::black_box(&buf);
-}
-
 /// Panic-safe guard that wipes a caller-owned `Seed` buffer in place on drop.
 #[cfg(all(feature = "zeroize", any(feature = "rand_core", feature = "pkcs8")))]
 struct SeedWipeGuard<'a>(&'a mut Seed);
@@ -161,11 +140,21 @@ pub struct SigningKey<P: MlDsaParams> {
 
 impl<P: MlDsaParams> Clone for SigningKey<P> {
     fn clone(&self) -> Self {
-        Self {
-            seed: self.seed,
-            expanded_key: self.expanded_key.clone(),
-            t1_packed: self.t1_packed,
-        }
+        let mut out = Self {
+            seed: Seed::default(),
+            expanded_key: ExpandedSigningKey::zeroed(),
+            t1_packed: P::zero_t1_packed(),
+        };
+        out.seed = self.seed;
+        out.expanded_key.rho = self.expanded_key.rho;
+        out.expanded_key.k = self.expanded_key.k;
+        out.expanded_key.tr = self.expanded_key.tr;
+        out.expanded_key.s1_hat = self.expanded_key.s1_hat;
+        out.expanded_key.s2_hat = self.expanded_key.s2_hat;
+        out.expanded_key.t0_hat = self.expanded_key.t0_hat;
+        out.expanded_key.a_hat = self.expanded_key.a_hat;
+        out.t1_packed = self.t1_packed;
+        out
     }
 }
 
@@ -193,8 +182,14 @@ impl<P: MlDsaParams> SigningKey<P> {
         }
     }
 
+    /// Generate an encoded verifying key and expanded signing key bytes directly into
+    /// caller-owned buffers.
+    ///
+    /// Avoids returning encoded secret key bytes by value (at `opt-level = "z"`, this
+    /// eliminates the full-key return copy and `K`, though small residual fragments may
+    /// still remain).
     #[inline(never)]
-    fn generate_keypair_encoded_into(
+    pub fn generate_keypair_encoded_into(
         seed: &Seed,
         pk: &mut EncodedVerifyingKey<P>,
         sk_bytes: &mut ExpandedSigningKeyBytes<P>,
@@ -205,6 +200,7 @@ impl<P: MlDsaParams> SigningKey<P> {
         let bytes = pk.as_mut_slice();
         bytes[..32].copy_from_slice(esk.rho.as_slice());
         bytes[32..].copy_from_slice(t1_packed.as_ref());
+        #[allow(deprecated)]
         esk.to_expanded_into(sk_bytes);
     }
 
@@ -219,7 +215,6 @@ impl<P: MlDsaParams> SigningKey<P> {
         Self::generate_keypair_encoded_into(seed, &mut pk, &mut sk_bytes);
         #[cfg(feature = "zeroize")]
         {
-            scrub_stack::<KEYGEN_SCRUB_BYTES>();
             (pk, (*sk_bytes).clone())
         }
         #[cfg(not(feature = "zeroize"))]
@@ -267,10 +262,7 @@ impl<P: MlDsaParams> SigningKey<P> {
         if ctx.len() > 255 {
             return Err(Error::new());
         }
-        let res = Self::sign_from_seed_inner(seed, msg, ctx, rnd);
-        #[cfg(feature = "zeroize")]
-        scrub_stack::<SIGN_SCRUB_BYTES>();
-        res
+        Self::sign_from_seed_inner(seed, msg, ctx, rnd)
     }
 
     /// Borrow the [`Seed`] value (32 bytes).
@@ -499,7 +491,6 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
         Self::init_from_seed_into(&mut esk, xi, t1_packed);
         #[cfg(feature = "zeroize")]
         {
-            scrub_stack::<KEYGEN_SCRUB_BYTES>();
             Self {
                 rho: esk.rho,
                 k: esk.k,
@@ -524,7 +515,6 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
             let _wipe = SeedWipeGuard(xi);
             let mut esk = Self::zeroed();
             Self::init_from_seed_into(&mut esk, _wipe.0, t1_packed);
-            scrub_stack::<KEYGEN_SCRUB_BYTES>();
             Self {
                 rho: esk.rho,
                 k: esk.k,
@@ -549,7 +539,6 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
             let _wipe = SeedWipeGuard(xi);
             let mut esk = Self::zeroed();
             Self::init_from_seed_discard_t1(&mut esk, _wipe.0);
-            scrub_stack::<KEYGEN_SCRUB_BYTES>();
             Self {
                 rho: esk.rho,
                 k: esk.k,
@@ -574,7 +563,6 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
         Self::init_from_seed_discard_t1(&mut esk, seed);
         #[cfg(feature = "zeroize")]
         {
-            scrub_stack::<KEYGEN_SCRUB_BYTES>();
             Self {
                 rho: esk.rho,
                 k: esk.k,
@@ -900,8 +888,6 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
             bad
             // `p` drops and zeroizes in place here.
         };
-        #[cfg(feature = "zeroize")]
-        scrub_stack::<4096>();
         if bad != 0 {
             return Err(Error::new());
         }
@@ -957,7 +943,6 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
         Self::init_from_valid_expanded_inner(&mut esk, enc);
         #[cfg(feature = "zeroize")]
         {
-            scrub_stack::<IMPORT_SCRUB_BYTES>();
             Self {
                 rho: esk.rho,
                 k: esk.k,
@@ -1000,8 +985,15 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
         Self::from_valid_expanded(enc)
     }
 
+    /// DEPRECATED: encode an expanded signing key to FIPS 204 Algorithm 24 bytes directly
+    /// into a caller-owned buffer.
+    ///
+    /// Avoids returning encoded secret key bytes by value (at `opt-level = "z"`, this
+    /// eliminates the full-key return copy and `K`, though small residual fragments may
+    /// still remain).
+    #[deprecated(since = "0.1.0", note = "use `SigningKey::to_seed` instead")]
     #[inline(never)]
-    fn to_expanded_into(&self, out: &mut ExpandedSigningKeyBytes<P>) {
+    pub fn to_expanded_into(&self, out: &mut ExpandedSigningKeyBytes<P>) {
         let bytes = out.as_mut_slice();
         bytes[..32].copy_from_slice(self.rho.as_slice());
         bytes[32..64].copy_from_slice(self.k.as_slice());
@@ -1045,10 +1037,10 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
     #[must_use]
     pub fn to_expanded(&self) -> ExpandedSigningKeyBytes<P> {
         let mut out = Scratch::new(ExpandedSigningKeyBytes::<P>::default());
+        #[allow(deprecated)]
         self.to_expanded_into(&mut out);
         #[cfg(feature = "zeroize")]
         {
-            scrub_stack::<IMPORT_SCRUB_BYTES>();
             (*out).clone()
         }
         #[cfg(not(feature = "zeroize"))]

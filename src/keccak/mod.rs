@@ -2,12 +2,14 @@
 
 pub(crate) mod scalar;
 
+#[cfg_attr(fast_ml_dsa_backend = "scalar", allow(dead_code))]
 #[cfg(all(
     feature = "simd",
     target_arch = "x86_64",
     any(test, not(fast_ml_dsa_backend = "scalar"))
 ))]
 pub(crate) mod avx2;
+#[cfg_attr(fast_ml_dsa_backend = "scalar", allow(dead_code))]
 #[cfg(all(
     feature = "simd",
     target_arch = "x86_64",
@@ -17,6 +19,7 @@ pub(crate) mod avx2;
     )
 ))]
 pub(crate) mod avx512;
+#[cfg_attr(fast_ml_dsa_backend = "scalar", allow(dead_code))]
 #[cfg(all(
     feature = "simd",
     target_arch = "aarch64",

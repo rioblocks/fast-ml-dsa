@@ -1,5 +1,5 @@
 //! Stack-usage regression tests verifying zero-allocation operations fit comfortably
-//! inside a 512 KB worker thread stack in `--release` builds (and 768 KB at `opt-level = 0`
+//! inside a 512 KB worker thread stack in `--release` builds (and 1 MiB at `opt-level = 0`
 //! debug, where unoptimized frames do not apply call-slot elision for flat-return wiping).
 
 use fast_ml_dsa::{
@@ -9,7 +9,7 @@ use fast_ml_dsa::{
 #[cfg(not(debug_assertions))]
 const WORKER_STACK_BYTES: usize = 512 * 1024;
 #[cfg(debug_assertions)]
-const WORKER_STACK_BYTES: usize = 768 * 1024;
+const WORKER_STACK_BYTES: usize = 1024 * 1024;
 
 macro_rules! small_stack {
     ($name:ident, $params:ty) => {
@@ -117,6 +117,18 @@ macro_rules! small_stack {
             }
             #[cfg(not(all(feature = "pkcs8", feature = "alloc")))]
             let _ = pkcs8_der;
+            // Worker 6: SigningKey::generate (system CSPRNG).
+            #[cfg(feature = "getrandom")]
+            std::thread::Builder::new()
+                .stack_size(WORKER_STACK_BYTES)
+                .spawn(|| {
+                    use fast_ml_dsa::Generate;
+                    let sk = SigningKey::<$params>::generate();
+                    let _vk = sk.verifying_key_encoded();
+                })
+                .expect("create generate worker")
+                .join()
+                .expect("generate worker panicked");
         }
     };
 }

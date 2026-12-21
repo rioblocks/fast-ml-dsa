@@ -62,11 +62,17 @@ jobs:
           FAST_ML_DSA_REQUIRE_SIMD: ${{ matrix.require_simd }}
         run: cargo test ${{ matrix.test_args }}
 
-      - name: Run stack tests (512 KB release, 768 KB opt-level=0 debug)
+      - name: Run stack tests (512 KB release, 1 MiB opt-level=0 debug)
         if: matrix.extra_checks
         run: |
           cargo test --release --test stack --all-features
           CARGO_PROFILE_TEST_OPT_LEVEL=0 cargo test --test stack --all-features
+
+      - name: Verify dead-stack wiping across opt-levels (2 and s)
+        if: matrix.extra_checks
+        run: |
+          CARGO_PROFILE_RELEASE_OPT_LEVEL=2 cargo test --release --all-features --test zeroize_stack
+          CARGO_PROFILE_RELEASE_OPT_LEVEL=s cargo test --release --all-features --test zeroize_stack
 
       - name: Verify zero heap allocations
         if: matrix.extra_checks
