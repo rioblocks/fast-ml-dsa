@@ -248,6 +248,8 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
 
         esk.rho = B32::from(rho);
         esk.k = B32::from(k_bytes);
+        #[cfg(feature = "zeroize")]
+        k_bytes.zeroize();
 
         expand_a_into::<P>(&rho, esk.a_hat.as_mut());
         expand_s_into::<P>(&rhop, esk.s1_hat.as_mut(), esk.s2_hat.as_mut());
@@ -469,15 +471,17 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
                 }
             }
 
-            if kappa >= max_kappa {
-                break Err(Error::new());
+            match kappa.checked_add(P::L as u16) {
+                Some(next) if next <= max_kappa => kappa = next,
+                _ => break Err(Error::new()),
             }
-            kappa += P::L as u16;
         };
 
         #[cfg(feature = "zeroize")]
         {
             rhopp.zeroize();
+            c_tilde.zeroize();
+            w1_buf.as_mut().zeroize();
             for p in y.as_mut() {
                 p.zeroize();
             }
@@ -589,6 +593,15 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
             simd::caddq_poly(&mut sum_row);
             simd::power2round(&sum_row, &mut t1_row, &mut t0_row);
             packing::pack_t1(&t1_row, &mut t1_packed.as_mut()[i * 320..(i + 1) * 320]);
+            #[cfg(feature = "zeroize")]
+            s2_row.zeroize();
+        }
+        #[cfg(feature = "zeroize")]
+        {
+            w_row.zeroize();
+            sum_row.zeroize();
+            t1_row.zeroize();
+            t0_row.zeroize();
         }
         let mut tr = [0u8; 64];
         keccak::shake256_2(self.rho.as_slice(), t1_packed.as_ref(), &mut tr);
@@ -666,6 +679,8 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
             } else {
                 packing::pack_eta4(&p, dst);
             }
+            #[cfg(feature = "zeroize")]
+            p.zeroize();
         }
         for i in 0..P::K {
             let mut p = self.s2_hat.as_ref()[i];
@@ -676,11 +691,15 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
             } else {
                 packing::pack_eta4(&p, dst);
             }
+            #[cfg(feature = "zeroize")]
+            p.zeroize();
         }
         for i in 0..P::K {
             let mut p = self.t0_hat.as_ref()[i];
             simd::inv_ntt_std(&mut p);
             packing::pack_t0(&p, &mut bytes[t0_off + i * 416..t0_off + (i + 1) * 416]);
+            #[cfg(feature = "zeroize")]
+            p.zeroize();
         }
         out
     }

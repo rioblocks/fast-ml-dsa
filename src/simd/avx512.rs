@@ -181,47 +181,46 @@ static INV_L4_ZQ: ZmmTable<8> = make_inv_l4(&ZETAS_QINV);
 static INV_L8_Z: ZmmTable<8> = make_inv_l8(&ZETAS);
 static INV_L8_ZQ: ZmmTable<8> = make_inv_l8(&ZETAS_QINV);
 
-#[inline(always)]
+#[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw")]
+#[inline]
 unsafe fn load_zmm(row: &[i32; 16]) -> __m512i {
     // SAFETY: Caller ensures AVX-512F and `row` comes from a 64-byte-aligned `ZmmTable`.
     unsafe { _mm512_load_si512(row.as_ptr().cast()) }
 }
 
 /// Seiler Montgomery multiply where `b` has identical even/odd 32-bit lanes (`len >= 2` or broadcast).
-#[inline(always)]
+#[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw")]
+#[inline]
 unsafe fn fqmul_vec_dup(a: __m512i, b: __m512i, b_qinv: __m512i, q: __m512i) -> __m512i {
     // SAFETY: Caller guarantees AVX-512F/VL/DQ/BW.
     // Because `a*b ≡ t*q (mod 2^32)`, the low 32 bits of `ab_odd` and `tq_odd` cancel with zero
     // borrow into bit 32, so masked 32-bit subtraction extracts the exact odd-lane high words.
-    unsafe {
-        let t = _mm512_mullo_epi32(a, b_qinv);
-        let ab_even = _mm512_mul_epi32(a, b);
-        let tq_even = _mm512_mul_epi32(t, q);
-        let a_odd = _mm512_srli_epi64::<32>(a);
-        let t_odd = _mm512_srli_epi64::<32>(t);
-        let ab_odd = _mm512_mul_epi32(a_odd, b);
-        let tq_odd = _mm512_mul_epi32(t_odd, q);
-        let r_even = _mm512_srli_epi64::<32>(_mm512_sub_epi64(ab_even, tq_even));
-        _mm512_mask_sub_epi32(r_even, 0xAAAA, ab_odd, tq_odd)
-    }
+    let t = _mm512_mullo_epi32(a, b_qinv);
+    let ab_even = _mm512_mul_epi32(a, b);
+    let tq_even = _mm512_mul_epi32(t, q);
+    let a_odd = _mm512_srli_epi64::<32>(a);
+    let t_odd = _mm512_srli_epi64::<32>(t);
+    let ab_odd = _mm512_mul_epi32(a_odd, b);
+    let tq_odd = _mm512_mul_epi32(t_odd, q);
+    let r_even = _mm512_srli_epi64::<32>(_mm512_sub_epi64(ab_even, tq_even));
+    _mm512_mask_sub_epi32(r_even, 0xAAAA, ab_odd, tq_odd)
 }
 
 /// Seiler Montgomery multiply for arbitrary per-lane `b` (used in layer `len = 1`).
-#[inline(always)]
+#[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw")]
+#[inline]
 unsafe fn fqmul_vec(a: __m512i, b: __m512i, b_qinv: __m512i, q: __m512i) -> __m512i {
     // SAFETY: Caller guarantees AVX-512F/VL/DQ/BW; same zero-borrow odd-lane property as `fqmul_vec_dup`.
-    unsafe {
-        let t = _mm512_mullo_epi32(a, b_qinv);
-        let ab_even = _mm512_mul_epi32(a, b);
-        let tq_even = _mm512_mul_epi32(t, q);
-        let a_odd = _mm512_srli_epi64::<32>(a);
-        let b_odd = _mm512_srli_epi64::<32>(b);
-        let t_odd = _mm512_srli_epi64::<32>(t);
-        let ab_odd = _mm512_mul_epi32(a_odd, b_odd);
-        let tq_odd = _mm512_mul_epi32(t_odd, q);
-        let r_even = _mm512_srli_epi64::<32>(_mm512_sub_epi64(ab_even, tq_even));
-        _mm512_mask_sub_epi32(r_even, 0xAAAA, ab_odd, tq_odd)
-    }
+    let t = _mm512_mullo_epi32(a, b_qinv);
+    let ab_even = _mm512_mul_epi32(a, b);
+    let tq_even = _mm512_mul_epi32(t, q);
+    let a_odd = _mm512_srli_epi64::<32>(a);
+    let b_odd = _mm512_srli_epi64::<32>(b);
+    let t_odd = _mm512_srli_epi64::<32>(t);
+    let ab_odd = _mm512_mul_epi32(a_odd, b_odd);
+    let tq_odd = _mm512_mul_epi32(t_odd, q);
+    let r_even = _mm512_srli_epi64::<32>(_mm512_sub_epi64(ab_even, tq_even));
+    _mm512_mask_sub_epi32(r_even, 0xAAAA, ab_odd, tq_odd)
 }
 
 #[inline(always)]
@@ -236,13 +235,12 @@ unsafe fn mont_reduce_pair(even: __m512i, odd: __m512i, q: __m512i, qinv: __m512
     }
 }
 
-#[inline(always)]
+#[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw")]
+#[inline]
 unsafe fn reduce32_vec(a: __m512i, q: __m512i, c_round: __m512i) -> __m512i {
     // SAFETY: Caller guarantees AVX-512F.
-    unsafe {
-        let t = _mm512_srai_epi32::<23>(_mm512_add_epi32(a, c_round));
-        _mm512_sub_epi32(a, _mm512_mullo_epi32(t, q))
-    }
+    let t = _mm512_srai_epi32::<23>(_mm512_add_epi32(a, c_round));
+    _mm512_sub_epi32(a, _mm512_mullo_epi32(t, q))
 }
 
 #[inline(always)]

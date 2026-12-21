@@ -159,6 +159,7 @@ pub(crate) struct MuBuilder(Shake256State);
 impl MuBuilder {
     #[inline]
     pub(crate) fn new(tr: &[u8], ctx: &[u8]) -> Self {
+        debug_assert!(ctx.len() <= 255);
         let mut s = Shake256State::new();
         s.absorb(tr);
         s.absorb(&[0u8, ctx.len() as u8]);
