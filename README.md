@@ -11,7 +11,7 @@ High-performance, zero-allocation, pure-Rust implementation of **FIPS 204 ML-DSA
   - `x86_64` **AVX2**: 8-lane register-resident NTT/InvNTT, polynomial, rejection-sampling (`rej_uniform`, `rej_eta2`, `rej_eta4`), and bit-packing kernels (zero `vpgatherdd`), plus 4-way Keccak-f[1600].
   - `aarch64` **NEON**: complete backend including NTT/InvNTT, polynomial kernels, 2-way Keccak-f[1600], and its own differential test (`neon_matches_scalar_bit_for_bit`); verified under `qemu-aarch64` emulation (not yet executed on physical ARM hardware — see [Verification Scope](#verification-scope)).
   - Dispatched automatically at runtime via `cpufeatures` — no `-C target-cpu=native` required.
-- **Zero heap allocations**: Flat `#[repr(C, align(64))]` inline storage across keys, signatures, and scratch buffers. Eliminates duplicate unpacked `s1`/`s2`/`t0` and `A_hat` clones, and fits inside a 512 KB thread stack even at `opt-level = 0`.
+- **Zero heap allocations**: Flat `#[repr(C, align(64))]` inline storage across keys, signatures, and scratch buffers. Eliminates duplicate unpacked `s1`/`s2`/`t0` and `A_hat` clones, and fits inside a 512 KB thread stack in `--release` builds (768 KB at `opt-level = 0` debug) across keygen, signing, verification, `try_from_expanded`, and PKCS#8 decoding.
 - **Division-free arithmetic**: `0 div`/`idiv` instructions across release builds (with and without `simd`). Uses Montgomery/Barrett reductions, branch-free `decompose`, `power2round`, `chknorm`, and `make_hint` predicate; see [Security](#security) for what is constant-time vs. variable-time by design.
 - **Streaming zero-allocation cold verification**: `VerifyingKey::verify_encoded` and `verify_encoded_mu` verify directly from wire bytes without ever storing the `K × L` matrix `A_hat`, batching `ExpandA` across rows in full groups of 8 (2 Keccak-x8 calls for ML-DSA-44, 4 for ML-DSA-65, 7 for ML-DSA-87).
 
@@ -69,6 +69,7 @@ assert!(VerifyingKey::<MlDsa65>::verify_encoded(
 \* `zeroize` is **enabled by default** (it was opt-in at earlier audited commit `1d5e2b4`; see [Security](#security)).
 
 - **MSRV**: Rust **1.89** (required for stabilized AVX-512 intrinsics such as `_mm512_ternarylogic_epi64` and `_mm512_rol_epi64` under `simd`).
+- **`wasm32-unknown-unknown`**: `getrandom` 0.4 requires its `wasm_js` feature on `wasm32-unknown-unknown`. Unless you enable `getrandom`'s `wasm_js` backend, build with `--no-default-features --features simd,alloc,pkcs8,zeroize,rand_core`.
 
 ## Benchmarks
 
@@ -193,9 +194,14 @@ No statistical timing test (`dudect`, `ctgrind`, or similar) has been run agains
 
 ### Secret Wiping (`zeroize`)
 
-`zeroize` is **enabled by default** (it was opt-in at earlier audited revision `1d5e2b4`), wiping key structs, Keccak sponge states, and temporary signing/sampling/PKCS#8 buffers using `zeroize::Zeroizing` and stack `Drop` guards so buffers are cleared even on panic unwind.
+`zeroize` is **enabled by default** and wipes:
+- Key structs (`SigningKey`, `ExpandedSigningKey`) in place on drop, including `xi`, `K`, `s1_hat`, `s2_hat`, `t0_hat`, `rho`, and `tr`.
+- Keccak sponge states and temporary signing/sampling/PKCS#8 buffers via in-place `Zeroizing` drop guards (no `drop(guard)` moves) and panic-safe cleanup.
+- Dead stack frames after key generation, expanded-key import, PKCS#8 decoding, one-shot signing, and expanded-key encoding via flat-return lowering and a pure-safe stack scrubber (`scrub_stack`).
 
-**Caveat:** As with any Rust crate, `zeroize` cannot guarantee clearing of caller-saved CPU/SIMD registers (`zmm`, `ymm`, `v`) or compiler-spilled stack copies without target-specific assembly barriers.
+`tests/zeroize_stack.rs` verifies **0 leftover copies** of `xi`, `K`, `rho'`, `rho''`, and sampled secret polynomial chunks in dead stack memory across all 15 operations × all 3 parameter sets (45/45 clean) in release builds.
+
+**Caveat:** As with any Rust crate, `zeroize` cannot guarantee clearing of caller-saved CPU/SIMD registers (`zmm`, `ymm`, `v`), compiler spills in unoptimized debug builds, or heap memory owned by callers.
 
 ### Deterministic vs. Hedged Signing
 
@@ -215,7 +221,7 @@ Keys, expanded matrices, and signing/verification scratch buffers live entirely 
 - **ML-DSA-65:** `ExpandedSigningKey` ~47 KB, `VerifyingKey` ~38.0 KB
 - **ML-DSA-87:** `ExpandedSigningKey` ~79 KB, `VerifyingKey` ~66.7 KB
 
-`tests/stack.rs` verifies that keygen, signing, cold verify, and warm verify each fit inside a **512 KB** thread stack in both `opt-level = 0` debug and `--release` builds. **Warning:** on bare-metal or embedded targets without stack guard pages, a stack overflow corrupts memory silently — size task stacks conservatively and avoid keeping multiple key structs live on the same frame.
+`tests/stack.rs` verifies that `SigningKey::from_seed`, `sign_deterministic`, `verify_encoded`, `VerifyingKey::decode` + `verify_with_context`, `ExpandedSigningKey::try_from_expanded`, `SigningKey::from_pkcs8_der`, and `ExpandedSigningKey::from_pkcs8_der` each fit inside a **512 KB** thread stack in `--release` builds (and **768 KB** at `opt-level = 0` debug, where unoptimized frames skip call-slot elision for flat-return wiping) across ML-DSA-44, 65, and 87. **Warning:** on bare-metal or embedded targets without stack guard pages, a stack overflow corrupts memory silently — size task stacks conservatively and avoid keeping multiple key structs live on the same frame.
 
 ### Expanded Signing Key Validation
 
@@ -225,13 +231,15 @@ FIPS 204 deprecates expanded private keys in favor of 32-byte seeds. (At earlier
 
 ### Audit Status
 
-Commit `1d5e2b4` underwent an internal source review and dynamic testing pass (`Claude Mythos 5.2`):
-- No exploitable cryptographic vulnerability was found.
-- Key generation, signing, and verification matched FIPS 204 on 5,000 NIST ACVP and Wycheproof checks across all five backend configurations (AVX-512, forced AVX2, x86_64 scalar, aarch64 NEON under QEMU, aarch64 scalar under QEMU), with only the six malformed `from_expanded` keys noted above.
-- 480,000 mutated signature/key/message/context checks and 144,000 mutated PKCS#8/SPKI DER checks showed zero unauthorized accepts and zero panics, agreeing 100% with `ml-dsa` v0.1.3 and `libcrux-ml-dsa` v0.0.13.
+Two internal source review and dynamic testing rounds (`Claude Mythos 5.2`) have been completed, at `1d5e2b4` (Round 1) and `aca8b7e` (Round 2), followed by remediation of all Round 2 findings (`N-1`–`N-9`):
+- **No exploitable cryptographic vulnerability** was found in either round. All Round 1 blockers (`P-1`–`P-3`) and findings `S-1`, `S-2`, `S-3`, and `S-6` were confirmed closed at `aca8b7e`.
+- **5,012 NIST ACVP and Wycheproof checks** passed (0 failures, 0 skipped, including all 6 malformed `from_expanded` keys rejected) across 6 configurations: AVX-512, forced AVX2, x86_64 scalar, aarch64 NEON under QEMU, aarch64 scalar under QEMU, and aarch64 `--no-default-features` under QEMU.
+- **480,000 + 5 × 30,000** mutated signature/key/message/context checks and **144,000 + 5 × 36,000** mutated PKCS#8/SPKI DER checks showed zero unauthorized accepts and zero panics, agreeing 100% with `ml-dsa` v0.1.3 and `libcrux-ml-dsa` v0.0.13.
 - Guard-page bounds testing on AVX2 and AVX-512 kernels passed with zero faults and bit-for-bit equality against scalar.
+- **0 `div`/`idiv` instructions** in both the library and the fully instantiated `alloc_check` binary (with and without `simd`), and MSRV Rust **1.89** verified across all targets and feature sets.
+- **Round 2 remediation fixes** closed dead-stack secret residue (`N-1`, verified 45/45 clean in `tests/zeroize_stack.rs`), removed a private hostname (`N-2`), fixed the plain debug `cargo test` stack overflow (`N-3`), reduced PKCS#8 decoding stack via direct `ExpandedSigningKey` decoding (`N-4`, verified in `tests/stack.rs`), fixed and verified all **9/9 Kani harnesses** including real `montgomery_reduce` and `fqmul_precomp` (`N-5`/`N-7`), hardened `.github/workflows/ci.yml` (`N-5`), added attribution under `baseline-prof/instrumented-ml-dsa/` (`N-8`), and documented `wasm32` feature flags (`N-9`).
 
-**Disclaimer:** This review was performed by a single AI reviewer with two independent second readings of the SIMD and Keccak code. It is **not a formal proof and not a substitute for an independent external human cryptographic audit**.
+**Disclaimer:** These reviews were performed by a single AI reviewer (with two independent second readings of the SIMD and Keccak code in Round 1). They are **not a formal proof and not a substitute for an independent external human cryptographic audit**.
 
 ### Attribution
 
@@ -248,11 +256,12 @@ The public API surface, parameter traits, and `src/pkcs8.rs` are adapted from th
   - `parity.rs`: 64 vectors × 3 parameter sets matching `ml-dsa 0.1.3` and `libcrux-ml-dsa 0.0.13` byte-for-byte.
   - `vectors_and_mutations.rs`: deterministic cross-engine vectors (external, internal, external-`mu`), structured signature/key/message/context mutations (`z` boundary checks and 12 hint corruption classes), and mutated PKCS#8/SPKI DER tests matching `ml-dsa 0.1.3`.
   - `kat.rs`, `key_cache.rs`, `pkcs8.rs`, `proptests.rs`.
-  - `stack.rs`: passes inside a 512 KB thread stack at both `opt-level = 0` and `--release`.
-- **Assembly Audit**: Release builds verified to contain **0 `div`/`idiv` instructions** (both with and without `simd`), **0** AVX2 `vpgather` instructions, and **0** ZMM spills or `memcpy` calls in `ntt_avx512`, `inv_ntt_{tomont,std}_avx512`, and `pack_{z18,z20,w1_6}_avx512`.
+  - `stack.rs`: passes inside a 512 KB thread stack in `--release` and 768 KB at `opt-level = 0` debug (covering keygen+sign, cold/warm verify, `try_from_expanded`, and PKCS#8 decoding).
+  - `zeroize_stack.rs`: verifies drop-in-place wiping and 0 dead-stack secret residue across 15 operations × 3 parameter sets (45/45 clean) in release builds, with a positive-control canary test.
+- **Assembly Audit**: Release builds of the fully instantiated `alloc_check` example verified to contain **0 `div`/`idiv` instructions** (both with and without `simd`), **0** AVX2 `vpgather` instructions, and **0** ZMM spills or `memcpy` calls in `ntt_avx512`, `inv_ntt_{tomont,std}_avx512`, and `pack_{z18,z20,w1_6}_avx512`.
 - **Zero-Allocation Audit**: `cargo run --release --example alloc_check` verified `allocs=0 reallocs=0` on all 11 operations across ML-DSA-44, 65, and 87.
-- **`aarch64` NEON Status**: Complete (NTT/InvNTT, polynomial kernels, 2-way Keccak-f[1600], differential test) and verified under **`qemu-aarch64` emulation** (`--lib`, `--test parity`, `alloc_check`, and audit vector/mutation suites). **Not yet executed on physical ARM hardware.**
-- **External Vectors / Kani**: Official NIST ACVP and Wycheproof JSON corpora are not vendored in the repository (see comments in `tests/vectors_and_mutations.rs` for running them externally). Kani harnesses are included in `src/lib.rs` and wired into Linux CI; they are not runnable on Windows.
+- **`aarch64` NEON Status**: Complete (NTT/InvNTT, polynomial kernels, 2-way Keccak-f[1600], differential test) and verified under **`qemu-aarch64` emulation** (full test suite with NEON, scalar, and `--no-default-features`, `alloc_check`, and audit vector/mutation suites). **Not yet executed on physical ARM hardware.**
+- **External Vectors / Kani**: Official NIST ACVP and Wycheproof JSON corpora are not vendored in the repository (see comments in `tests/vectors_and_mutations.rs` for running them externally). All **9/9 Kani harnesses** in `src/lib.rs` (including real `montgomery_reduce` and `fqmul_precomp` over all `ZETAS`, `F_MONT`, and `F_STD`) are verified under Kani 0.68.0 (CBMC 6.11.0) in Linux Docker and wired into Linux CI.
 
 ## Commands
 

@@ -34,6 +34,6 @@ Please include as much of the following as practical:
 
 ## Audit Status
 
-`fast-ml-dsa` has undergone an internal source review and dynamic testing pass (`Claude Mythos 5.2`), including cross-engine vector testing, mutation testing, guard-page bounds testing on AVX2/AVX-512, and `qemu-aarch64` NEON verification. **This review is not a formal proof and is not a substitute for an independent external human cryptographic audit.** Evaluate risk accordingly before using this crate in high-assurance production systems.
+`fast-ml-dsa` has undergone two internal source review and dynamic testing rounds (`Claude Mythos 5.2`) at commits `1d5e2b4` (Round 1) and `aca8b7e` (Round 2), followed by remediation of all Round 2 findings (`N-1`–`N-9`): 5,012 NIST ACVP and Wycheproof checks across 6 configurations, mutation testing, guard-page bounds testing on AVX2/AVX-512, `qemu-aarch64` NEON verification, dead-stack zeroization regression testing (`tests/zeroize_stack.rs`, 45/45 clean in release), expanded stack tests (`tests/stack.rs`), and 9/9 Kani harnesses verified under Kani 0.68.0 (CBMC 6.11.0). **These reviews are not a formal proof and are not a substitute for an independent external human cryptographic audit.** Evaluate risk accordingly before using this crate in high-assurance production systems.
 
 See the [Security](README.md#security) section of `README.md` for documented timing behavior, secret wiping, stack usage, deterministic vs. hedged signing, and known limitations.

@@ -1,15 +1,38 @@
 //! Stack-usage regression tests verifying zero-allocation operations fit comfortably
-//! in a 512 KB worker thread stack in both `opt-level = 0` debug and `--release` builds.
+//! inside a 512 KB worker thread stack in `--release` builds (and 768 KB at `opt-level = 0`
+//! debug, where unoptimized frames do not apply call-slot elision for flat-return wiping).
 
-use fast_ml_dsa::{MlDsa44, MlDsa65, MlDsa87, Signature, SigningKey, VerifyingKey};
+use fast_ml_dsa::{
+    ExpandedSigningKey, MlDsa44, MlDsa65, MlDsa87, Signature, SigningKey, VerifyingKey,
+};
+
+#[cfg(not(debug_assertions))]
+const WORKER_STACK_BYTES: usize = 512 * 1024;
+#[cfg(debug_assertions)]
+const WORKER_STACK_BYTES: usize = 768 * 1024;
 
 macro_rules! small_stack {
     ($name:ident, $params:ty) => {
         #[test]
+        #[allow(deprecated)]
         fn $name() {
-            // Worker 1 (512 KB): KeyGen + Sign + export compact wire bytes.
+            // Prepare compact encoded inputs on the main thread.
+            let (exp_bytes, pkcs8_der) = {
+                let key = SigningKey::<$params>::from_seed(&[7; 32].into());
+                let exp = key.expanded_key().to_expanded();
+                #[cfg(all(feature = "pkcs8", feature = "alloc"))]
+                let der = {
+                    use pkcs8::EncodePrivateKey;
+                    key.to_pkcs8_der().expect("encode pkcs8").as_bytes().to_vec()
+                };
+                #[cfg(not(all(feature = "pkcs8", feature = "alloc")))]
+                let der: Vec<u8> = Vec::new();
+                (exp, der)
+            };
+
+            // Worker 1: KeyGen + Sign + export compact wire bytes.
             let (vk_bytes, sig_bytes) = std::thread::Builder::new()
-                .stack_size(512 * 1024)
+                .stack_size(WORKER_STACK_BYTES)
                 .spawn(|| {
                     let key = SigningKey::<$params>::from_seed(&[7; 32].into());
                     let vk_bytes = key.verifying_key_encoded();
@@ -24,9 +47,9 @@ macro_rules! small_stack {
                 .join()
                 .expect("signing worker panicked");
 
-            // Worker 2 (512 KB): Streaming cold verify + decoded warm verify.
+            // Worker 2: Streaming cold verify + decoded warm verify.
             std::thread::Builder::new()
-                .stack_size(512 * 1024)
+                .stack_size(WORKER_STACK_BYTES)
                 .spawn(move || {
                     assert!(VerifyingKey::<$params>::verify_encoded(
                         &vk_bytes,
@@ -48,6 +71,52 @@ macro_rules! small_stack {
                 .expect("create verify worker")
                 .join()
                 .expect("verify worker panicked");
+
+            // Worker 3: ExpandedSigningKey::try_from_expanded.
+            std::thread::Builder::new()
+                .stack_size(WORKER_STACK_BYTES)
+                .spawn(move || {
+                    let esk = ExpandedSigningKey::<$params>::try_from_expanded(&exp_bytes)
+                        .expect("try_from_expanded");
+                    let _sig = esk
+                        .sign_deterministic(b"message", b"context")
+                        .expect("sign");
+                })
+                .expect("create try_from_expanded worker")
+                .join()
+                .expect("try_from_expanded worker panicked");
+
+            // Workers 4 & 5: PKCS#8 SigningKey & ExpandedSigningKey decoding.
+            #[cfg(all(feature = "pkcs8", feature = "alloc"))]
+            {
+                use pkcs8::DecodePrivateKey;
+                let der_for_sk = pkcs8_der.clone();
+                std::thread::Builder::new()
+                    .stack_size(WORKER_STACK_BYTES)
+                    .spawn(move || {
+                        let sk = SigningKey::<$params>::from_pkcs8_der(&der_for_sk)
+                            .expect("SigningKey::from_pkcs8_der");
+                        let _vk = sk.verifying_key_encoded();
+                    })
+                    .expect("create pkcs8 sk worker")
+                    .join()
+                    .expect("pkcs8 sk worker panicked");
+
+                std::thread::Builder::new()
+                    .stack_size(WORKER_STACK_BYTES)
+                    .spawn(move || {
+                        let esk = ExpandedSigningKey::<$params>::from_pkcs8_der(&pkcs8_der)
+                            .expect("ExpandedSigningKey::from_pkcs8_der");
+                        let _sig = esk
+                            .sign_deterministic(b"message", b"context")
+                            .expect("sign");
+                    })
+                    .expect("create pkcs8 esk worker")
+                    .join()
+                    .expect("pkcs8 esk worker panicked");
+            }
+            #[cfg(not(all(feature = "pkcs8", feature = "alloc")))]
+            let _ = pkcs8_der;
         }
     };
 }

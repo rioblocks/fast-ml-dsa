@@ -118,14 +118,55 @@ impl<P: MlDsaParams> Drop for SignScratch<P> {
     }
 }
 
+#[cfg(feature = "zeroize")]
+pub(crate) const KEYGEN_SCRUB_BYTES: usize = 24 * 1024;
+
+#[cfg(feature = "zeroize")]
+const IMPORT_SCRUB_BYTES: usize = 16 * 1024;
+
+#[cfg(feature = "zeroize")]
+const SIGN_SCRUB_BYTES: usize = 48 * 1024;
+
+/// Best-effort dead-stack scrubber (pure safe Rust, zero `unsafe`).
+///
+/// Runs in a sibling frame after a `#[inline(never)]` inner routine returns,
+/// wiping leftover temporary frames up to `N` bytes below the caller frame.
+#[cfg(feature = "zeroize")]
+#[inline(never)]
+pub(crate) fn scrub_stack<const N: usize>() {
+    let mut buf = [0u8; N];
+    buf.zeroize();
+    core::hint::black_box(&buf);
+}
+
+/// Panic-safe guard that wipes a caller-owned `Seed` buffer in place on drop.
+#[cfg(all(feature = "zeroize", any(feature = "rand_core", feature = "pkcs8")))]
+struct SeedWipeGuard<'a>(&'a mut Seed);
+
+#[cfg(all(feature = "zeroize", any(feature = "rand_core", feature = "pkcs8")))]
+impl Drop for SeedWipeGuard<'_> {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
 /// ML-DSA signing key (private seed + expanded signing state + packed `t1`).
 ///
 /// Stored completely flat inline with 64-byte alignment — zero heap allocations.
-#[derive(Clone)]
 pub struct SigningKey<P: MlDsaParams> {
     seed: Seed,
     expanded_key: ExpandedSigningKey<P>,
     t1_packed: P::T1Packed,
+}
+
+impl<P: MlDsaParams> Clone for SigningKey<P> {
+    fn clone(&self) -> Self {
+        Self {
+            seed: self.seed,
+            expanded_key: self.expanded_key.clone(),
+            t1_packed: self.t1_packed,
+        }
+    }
 }
 
 impl<P: MlDsaParams> SigningKey<P> {
@@ -133,30 +174,58 @@ impl<P: MlDsaParams> SigningKey<P> {
     #[inline(never)]
     #[must_use]
     pub fn from_seed(xi: &Seed) -> Self {
-        let mut sk = Self {
+        let mut t1_packed = P::zero_t1_packed();
+        Self {
             seed: *xi,
-            expanded_key: ExpandedSigningKey::zeroed(),
-            t1_packed: P::zero_t1_packed(),
-        };
-        Self::init_from_seed(&mut sk, xi);
-        sk
+            expanded_key: ExpandedSigningKey::from_seed_with_t1(xi, &mut t1_packed),
+            t1_packed,
+        }
     }
 
-    /// Initialize `dst` in place from `xi` to minimize stack usage even at `opt-level = 0`.
-    fn init_from_seed(dst: &mut Self, xi: &Seed) {
-        ExpandedSigningKey::init_from_seed_into(&mut dst.expanded_key, xi, &mut dst.t1_packed);
+    #[cfg(any(feature = "rand_core", feature = "pkcs8"))]
+    #[inline(never)]
+    pub(crate) fn from_seed_and_wipe(xi: &mut Seed) -> Self {
+        let mut t1_packed = P::zero_t1_packed();
+        Self {
+            seed: *xi,
+            expanded_key: ExpandedSigningKey::from_seed_with_t1_and_wipe(xi, &mut t1_packed),
+            t1_packed,
+        }
+    }
+
+    #[inline(never)]
+    fn generate_keypair_encoded_into(
+        seed: &Seed,
+        pk: &mut EncodedVerifyingKey<P>,
+        sk_bytes: &mut ExpandedSigningKeyBytes<P>,
+    ) {
+        let mut esk = ExpandedSigningKey::<P>::zeroed();
+        let mut t1_packed = P::zero_t1_packed();
+        ExpandedSigningKey::init_from_seed_into(&mut esk, seed, &mut t1_packed);
+        let bytes = pk.as_mut_slice();
+        bytes[..32].copy_from_slice(esk.rho.as_slice());
+        bytes[32..].copy_from_slice(t1_packed.as_ref());
+        esk.to_expanded_into(sk_bytes);
     }
 
     /// Generate an encoded verifying key and expanded signing key bytes directly from a seed.
+    #[inline(never)]
     #[must_use]
     pub fn generate_keypair_encoded(
         seed: &Seed,
     ) -> (EncodedVerifyingKey<P>, ExpandedSigningKeyBytes<P>) {
-        let sk = Self::from_seed(seed);
-        let pk = sk.verifying_key_encoded();
-        #[allow(deprecated)]
-        let sk_bytes = sk.expanded_key.to_expanded();
-        (pk, sk_bytes)
+        let mut pk = EncodedVerifyingKey::<P>::default();
+        let mut sk_bytes = Scratch::new(ExpandedSigningKeyBytes::<P>::default());
+        Self::generate_keypair_encoded_into(seed, &mut pk, &mut sk_bytes);
+        #[cfg(feature = "zeroize")]
+        {
+            scrub_stack::<KEYGEN_SCRUB_BYTES>();
+            (pk, (*sk_bytes).clone())
+        }
+        #[cfg(not(feature = "zeroize"))]
+        {
+            (pk, sk_bytes.0)
+        }
     }
 
     /// Encode the associated verifying key without constructing a full `VerifyingKey`.
@@ -169,10 +238,26 @@ impl<P: MlDsaParams> SigningKey<P> {
         out
     }
 
+    #[inline(never)]
+    fn sign_from_seed_inner(
+        seed: &Seed,
+        msg: &[u8],
+        ctx: &[u8],
+        rnd: &B32,
+    ) -> Result<EncodedSignature<P>, Error> {
+        let mut esk = ExpandedSigningKey::<P>::zeroed();
+        let mut t1_packed = P::zero_t1_packed();
+        ExpandedSigningKey::init_from_seed_into(&mut esk, seed, &mut t1_packed);
+        let mu = MuBuilder::new(esk.tr.as_slice(), ctx).message(&[msg]);
+        let sig = esk.try_raw_sign_mu(&mu, rnd)?;
+        Ok(sig.encode())
+    }
+
     /// One-shot sign directly from a 32-byte seed, returning the encoded signature bytes.
     ///
     /// # Errors
     /// Returns [`Error`] if `ctx.len() > 255` or rejection sampling is exhausted.
+    #[inline(never)]
     pub fn sign_from_seed(
         seed: &Seed,
         msg: &[u8],
@@ -182,10 +267,10 @@ impl<P: MlDsaParams> SigningKey<P> {
         if ctx.len() > 255 {
             return Err(Error::new());
         }
-        let sk = Self::from_seed(seed);
-        let mu = MuBuilder::new(sk.expanded_key.tr.as_slice(), ctx).message(&[msg]);
-        let sig = sk.expanded_key.try_raw_sign_mu(&mu, rnd)?;
-        Ok(sig.encode())
+        let res = Self::sign_from_seed_inner(seed, msg, ctx, rnd);
+        #[cfg(feature = "zeroize")]
+        scrub_stack::<SIGN_SCRUB_BYTES>();
+        res
     }
 
     /// Borrow the [`Seed`] value (32 bytes).
@@ -229,8 +314,13 @@ impl<P: MlDsaParams> KeyExport for SigningKey<P> {
 #[cfg(feature = "rand_core")]
 impl<P: MlDsaParams> Generate for SigningKey<P> {
     fn try_generate_from_rng<R: TryCryptoRng + ?Sized>(rng: &mut R) -> Result<Self, R::Error> {
-        let seed = Scratch::new(Seed::try_generate_from_rng(rng)?);
-        Ok(Self::from_seed(&seed))
+        let mut seed = Seed::default();
+        if let Err(e) = rng.try_fill_bytes(seed.as_mut_slice()) {
+            #[cfg(feature = "zeroize")]
+            seed.zeroize();
+            return Err(e);
+        }
+        Ok(Self::from_seed_and_wipe(&mut seed))
     }
 }
 
@@ -301,7 +391,6 @@ impl<P: MlDsaParams> ZeroizeOnDrop for SigningKey<P> {}
 /// Expanded ML-DSA signing key storing canonical NTT-domain secrets and matrix `A_hat`.
 ///
 /// Flat inline 64-byte aligned storage with zero heap allocations.
-#[derive(Clone)]
 pub struct ExpandedSigningKey<P: MlDsaParams> {
     pub(crate) rho: B32,
     pub(crate) k: B32,
@@ -312,8 +401,23 @@ pub struct ExpandedSigningKey<P: MlDsaParams> {
     pub(crate) a_hat: P::MatKL,
 }
 
+impl<P: MlDsaParams> Clone for ExpandedSigningKey<P> {
+    fn clone(&self) -> Self {
+        Self {
+            rho: self.rho,
+            k: self.k,
+            tr: self.tr,
+            s1_hat: self.s1_hat,
+            s2_hat: self.s2_hat,
+            t0_hat: self.t0_hat,
+            a_hat: self.a_hat,
+        }
+    }
+}
+
 impl<P: MlDsaParams> ExpandedSigningKey<P> {
-    fn zeroed() -> Self {
+    #[inline(always)]
+    pub(crate) fn zeroed() -> Self {
         Self {
             rho: B32::default(),
             k: B32::default(),
@@ -325,64 +429,141 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
         }
     }
 
-    fn init_from_seed_into(esk: &mut Self, xi: &Seed, t1_packed: &mut P::T1Packed) {
-        let mut seedbuf = Scratch::new([0u8; 128]);
-        keccak::shake256_3(
-            xi.as_slice(),
-            &[P::K as u8],
-            &[P::L as u8],
-            seedbuf.as_mut_slice(),
-        );
+    #[inline(never)]
+    pub(crate) fn init_from_seed_into(esk: &mut Self, xi: &Seed, t1_packed: &mut P::T1Packed) {
         let mut rho = [0u8; 32];
-        let mut rhop = Scratch::new([0u8; 64]);
-        let mut k_bytes = Scratch::new([0u8; 32]);
-        rho.copy_from_slice(&seedbuf[..32]);
-        rhop.copy_from_slice(&seedbuf[32..96]);
-        k_bytes.copy_from_slice(&seedbuf[96..128]);
-        drop(seedbuf);
-
-        esk.rho = B32::from(rho);
-        esk.k = B32::from(*k_bytes);
-        drop(k_bytes);
+        {
+            let mut seedbuf = Scratch::new([0u8; 128]);
+            keccak::shake256_3(
+                xi.as_slice(),
+                &[P::K as u8],
+                &[P::L as u8],
+                seedbuf.as_mut_slice(),
+            );
+            rho.copy_from_slice(&seedbuf[..32]);
+            esk.rho.as_mut_slice().copy_from_slice(&rho);
+            esk.k.as_mut_slice().copy_from_slice(&seedbuf[96..128]);
+            let rhop: &[u8; 64] = seedbuf[32..96].try_into().unwrap();
+            expand_s_into::<P>(rhop, esk.s1_hat.as_mut(), esk.s2_hat.as_mut());
+            // `seedbuf` drops and zeroizes in place here.
+        }
 
         expand_a_into::<P>(&rho, esk.a_hat.as_mut());
-        expand_s_into::<P>(&rhop, esk.s1_hat.as_mut(), esk.s2_hat.as_mut());
-        drop(rhop);
 
         // Transform s1 -> s1_hat first; leave s2 untransformed until after adding to A*s1.
         for p in esk.s1_hat.as_mut() {
             simd::ntt(p);
         }
 
-        let (mut w_row, mut sum_row, mut t1_row, mut t0_row) = (
-            Scratch::new(Poly::ZERO),
-            Scratch::new(Poly::ZERO),
-            Scratch::new(Poly::ZERO),
-            Scratch::new(Poly::ZERO),
-        );
-        let a_rows = esk.a_hat.as_ref();
-        for i in 0..P::K {
-            let row = &a_rows[i * P::L..(i + 1) * P::L];
-            simd::pointwise_mul_acc(row, esk.s1_hat.as_ref(), &mut w_row);
-            simd::inv_ntt_tomont(&mut w_row);
+        {
+            let (mut w_row, mut sum_row, mut t1_row) = (
+                Scratch::new(Poly::ZERO),
+                Scratch::new(Poly::ZERO),
+                Scratch::new(Poly::ZERO),
+            );
+            let a_rows = esk.a_hat.as_ref();
+            for i in 0..P::K {
+                let row = &a_rows[i * P::L..(i + 1) * P::L];
+                simd::pointwise_mul_acc(row, esk.s1_hat.as_ref(), &mut w_row);
+                simd::inv_ntt_tomont(&mut w_row);
 
-            // esk.s2_hat[i] still holds raw s2[i]: add BEFORE transforming to NTT in place.
-            // Eliminates all K redundant inv_ntt_std calls during KeyGen!
-            let s2_row = &mut esk.s2_hat.as_mut()[i];
-            simd::poly_add(&w_row, s2_row, &mut sum_row);
-            simd::ntt(s2_row);
-            simd::caddq_poly(&mut sum_row);
+                // esk.s2_hat[i] still holds raw s2[i]: add BEFORE transforming to NTT in place.
+                // Eliminates all K redundant inv_ntt_std calls during KeyGen!
+                let s2_row = &mut esk.s2_hat.as_mut()[i];
+                simd::poly_add(&w_row, s2_row, &mut sum_row);
+                simd::ntt(s2_row);
+                simd::caddq_poly(&mut sum_row);
 
-            simd::power2round(&sum_row, &mut t1_row, &mut t0_row);
-            packing::pack_t1(&t1_row, &mut t1_packed.as_mut()[i * 320..(i + 1) * 320]);
-            simd::ntt(&mut t0_row);
-            esk.t0_hat.as_mut()[i] = *t0_row;
+                let t0_row = &mut esk.t0_hat.as_mut()[i];
+                simd::power2round(&sum_row, &mut t1_row, t0_row);
+                packing::pack_t1(&t1_row, &mut t1_packed.as_mut()[i * 320..(i + 1) * 320]);
+                simd::ntt(t0_row);
+            }
+            // `w_row`, `sum_row`, `t1_row` drop and zeroize in place here.
         }
-        drop((w_row, sum_row, t1_row, t0_row));
 
         let mut tr = [0u8; 64];
         keccak::shake256_2(&rho, t1_packed.as_ref(), &mut tr);
-        esk.tr = B64::from(tr);
+        esk.tr.as_mut_slice().copy_from_slice(&tr);
+    }
+
+    #[inline(never)]
+    pub(crate) fn init_from_seed_discard_t1(esk: &mut Self, xi: &Seed) {
+        let mut t1_packed = P::zero_t1_packed();
+        Self::init_from_seed_into(esk, xi, &mut t1_packed);
+    }
+
+    #[inline(never)]
+    pub(crate) fn from_seed_with_t1(xi: &Seed, t1_packed: &mut P::T1Packed) -> Self {
+        let mut esk = Self::zeroed();
+        Self::init_from_seed_into(&mut esk, xi, t1_packed);
+        #[cfg(feature = "zeroize")]
+        {
+            scrub_stack::<KEYGEN_SCRUB_BYTES>();
+            Self {
+                rho: esk.rho,
+                k: esk.k,
+                tr: esk.tr,
+                s1_hat: esk.s1_hat,
+                s2_hat: esk.s2_hat,
+                t0_hat: esk.t0_hat,
+                a_hat: esk.a_hat,
+            }
+        }
+        #[cfg(not(feature = "zeroize"))]
+        {
+            esk
+        }
+    }
+
+    #[cfg(any(feature = "rand_core", feature = "pkcs8"))]
+    #[inline(never)]
+    pub(crate) fn from_seed_with_t1_and_wipe(xi: &mut Seed, t1_packed: &mut P::T1Packed) -> Self {
+        #[cfg(feature = "zeroize")]
+        {
+            let _wipe = SeedWipeGuard(xi);
+            let mut esk = Self::zeroed();
+            Self::init_from_seed_into(&mut esk, _wipe.0, t1_packed);
+            scrub_stack::<KEYGEN_SCRUB_BYTES>();
+            Self {
+                rho: esk.rho,
+                k: esk.k,
+                tr: esk.tr,
+                s1_hat: esk.s1_hat,
+                s2_hat: esk.s2_hat,
+                t0_hat: esk.t0_hat,
+                a_hat: esk.a_hat,
+            }
+        }
+        #[cfg(not(feature = "zeroize"))]
+        {
+            Self::from_seed_with_t1(xi, t1_packed)
+        }
+    }
+
+    #[cfg(feature = "pkcs8")]
+    #[inline(never)]
+    pub(crate) fn from_seed_and_wipe(xi: &mut Seed) -> Self {
+        #[cfg(feature = "zeroize")]
+        {
+            let _wipe = SeedWipeGuard(xi);
+            let mut esk = Self::zeroed();
+            Self::init_from_seed_discard_t1(&mut esk, _wipe.0);
+            scrub_stack::<KEYGEN_SCRUB_BYTES>();
+            Self {
+                rho: esk.rho,
+                k: esk.k,
+                tr: esk.tr,
+                s1_hat: esk.s1_hat,
+                s2_hat: esk.s2_hat,
+                t0_hat: esk.t0_hat,
+                a_hat: esk.a_hat,
+            }
+        }
+        #[cfg(not(feature = "zeroize"))]
+        {
+            Self::from_seed(xi)
+        }
     }
 
     /// Deterministically generate an expanded signing key from the specified seed.
@@ -390,9 +571,24 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
     #[must_use]
     pub fn from_seed(seed: &Seed) -> Self {
         let mut esk = Self::zeroed();
-        let mut t1_packed = P::zero_t1_packed();
-        Self::init_from_seed_into(&mut esk, seed, &mut t1_packed);
-        esk
+        Self::init_from_seed_discard_t1(&mut esk, seed);
+        #[cfg(feature = "zeroize")]
+        {
+            scrub_stack::<KEYGEN_SCRUB_BYTES>();
+            Self {
+                rho: esk.rho,
+                k: esk.k,
+                tr: esk.tr,
+                s1_hat: esk.s1_hat,
+                s2_hat: esk.s2_hat,
+                t0_hat: esk.t0_hat,
+                a_hat: esk.a_hat,
+            }
+        }
+        #[cfg(not(feature = "zeroize"))]
+        {
+            esk
+        }
     }
 
     /// Implementation of FIPS 204 Algorithm 7 (`ML-DSA.Sign_internal`).
@@ -647,29 +843,135 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
     #[must_use]
     pub fn verifying_key(&self) -> VerifyingKey<P> {
         let mut t1_packed = P::zero_t1_packed();
-        let (mut w_row, mut sum_row, mut t1_row, mut t0_row, mut s2_row) = (
-            Scratch::new(Poly::ZERO),
-            Scratch::new(Poly::ZERO),
-            Scratch::new(Poly::ZERO),
-            Scratch::new(Poly::ZERO),
-            Scratch::new(Poly::ZERO),
-        );
-        let a_rows = self.a_hat.as_ref();
-        for i in 0..P::K {
-            let row = &a_rows[i * P::L..(i + 1) * P::L];
-            simd::pointwise_mul_acc(row, self.s1_hat.as_ref(), &mut w_row);
-            simd::inv_ntt_tomont(&mut w_row);
-            *s2_row = self.s2_hat.as_ref()[i];
-            simd::inv_ntt_std(&mut s2_row);
-            simd::poly_add(&w_row, &s2_row, &mut sum_row);
-            simd::caddq_poly(&mut sum_row);
-            simd::power2round(&sum_row, &mut t1_row, &mut t0_row);
-            packing::pack_t1(&t1_row, &mut t1_packed.as_mut()[i * 320..(i + 1) * 320]);
+        {
+            let (mut w_row, mut sum_row, mut t1_row, mut t0_row, mut s2_row) = (
+                Scratch::new(Poly::ZERO),
+                Scratch::new(Poly::ZERO),
+                Scratch::new(Poly::ZERO),
+                Scratch::new(Poly::ZERO),
+                Scratch::new(Poly::ZERO),
+            );
+            let a_rows = self.a_hat.as_ref();
+            for i in 0..P::K {
+                let row = &a_rows[i * P::L..(i + 1) * P::L];
+                simd::pointwise_mul_acc(row, self.s1_hat.as_ref(), &mut w_row);
+                simd::inv_ntt_tomont(&mut w_row);
+                *s2_row = self.s2_hat.as_ref()[i];
+                simd::inv_ntt_std(&mut s2_row);
+                simd::poly_add(&w_row, &s2_row, &mut sum_row);
+                simd::caddq_poly(&mut sum_row);
+                simd::power2round(&sum_row, &mut t1_row, &mut t0_row);
+                packing::pack_t1(&t1_row, &mut t1_packed.as_mut()[i * 320..(i + 1) * 320]);
+            }
+            // Scratch polynomials drop and zeroize in place here.
         }
-        drop((w_row, sum_row, t1_row, t0_row, s2_row));
         let mut tr = [0u8; 64];
         keccak::shake256_2(self.rho.as_slice(), t1_packed.as_ref(), &mut tr);
         VerifyingKey::from_parts(self.rho, &t1_packed, B64::from(tr), &self.a_hat)
+    }
+
+    #[inline(never)]
+    fn validate_expanded_inner(enc: &ExpandedSigningKeyBytes<P>) -> Result<(), Error> {
+        let bytes = enc.as_slice();
+        let s1_off = 128;
+        let s2_off = s1_off + P::L * P::ETA_POLY_BYTES;
+
+        let bad = {
+            let mut p = Scratch::new(Poly::ZERO);
+            let mut bad = 0u32;
+            for j in 0..P::L {
+                let sl =
+                    &bytes[s1_off + j * P::ETA_POLY_BYTES..s1_off + (j + 1) * P::ETA_POLY_BYTES];
+                if P::ETA == 2 {
+                    bad |= packing::unpack_eta2_checked(sl, &mut p);
+                } else {
+                    bad |= packing::unpack_eta4_checked(sl, &mut p);
+                }
+            }
+            for i in 0..P::K {
+                let sl =
+                    &bytes[s2_off + i * P::ETA_POLY_BYTES..s2_off + (i + 1) * P::ETA_POLY_BYTES];
+                if P::ETA == 2 {
+                    bad |= packing::unpack_eta2_checked(sl, &mut p);
+                } else {
+                    bad |= packing::unpack_eta4_checked(sl, &mut p);
+                }
+            }
+            bad
+            // `p` drops and zeroizes in place here.
+        };
+        #[cfg(feature = "zeroize")]
+        scrub_stack::<4096>();
+        if bad != 0 {
+            return Err(Error::new());
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn init_from_valid_expanded_inner(esk: &mut Self, enc: &ExpandedSigningKeyBytes<P>) {
+        let bytes = enc.as_slice();
+        let mut rho = [0u8; 32];
+        rho.copy_from_slice(&bytes[..32]);
+        esk.rho.as_mut_slice().copy_from_slice(&rho);
+        esk.k.as_mut_slice().copy_from_slice(&bytes[32..64]);
+        esk.tr.as_mut_slice().copy_from_slice(&bytes[64..128]);
+
+        let s1_off = 128;
+        let s2_off = s1_off + P::L * P::ETA_POLY_BYTES;
+        let t0_off = s2_off + P::K * P::ETA_POLY_BYTES;
+
+        for j in 0..P::L {
+            let p = &mut esk.s1_hat.as_mut()[j];
+            let sl = &bytes[s1_off + j * P::ETA_POLY_BYTES..s1_off + (j + 1) * P::ETA_POLY_BYTES];
+            if P::ETA == 2 {
+                let _ = packing::unpack_eta2_checked(sl, p);
+            } else {
+                let _ = packing::unpack_eta4_checked(sl, p);
+            }
+            simd::ntt(p);
+        }
+        for i in 0..P::K {
+            let p = &mut esk.s2_hat.as_mut()[i];
+            let sl = &bytes[s2_off + i * P::ETA_POLY_BYTES..s2_off + (i + 1) * P::ETA_POLY_BYTES];
+            if P::ETA == 2 {
+                let _ = packing::unpack_eta2_checked(sl, p);
+            } else {
+                let _ = packing::unpack_eta4_checked(sl, p);
+            }
+            simd::ntt(p);
+        }
+        for i in 0..P::K {
+            let p = &mut esk.t0_hat.as_mut()[i];
+            let sl = &bytes[t0_off + i * 416..t0_off + (i + 1) * 416];
+            packing::unpack_t0(sl, p);
+            simd::ntt(p);
+        }
+
+        expand_a_into::<P>(&rho, esk.a_hat.as_mut());
+    }
+
+    #[inline(never)]
+    fn from_valid_expanded(enc: &ExpandedSigningKeyBytes<P>) -> Self {
+        let mut esk = Self::zeroed();
+        Self::init_from_valid_expanded_inner(&mut esk, enc);
+        #[cfg(feature = "zeroize")]
+        {
+            scrub_stack::<IMPORT_SCRUB_BYTES>();
+            Self {
+                rho: esk.rho,
+                k: esk.k,
+                tr: esk.tr,
+                s1_hat: esk.s1_hat,
+                s2_hat: esk.s2_hat,
+                t0_hat: esk.t0_hat,
+                a_hat: esk.a_hat,
+            }
+        }
+        #[cfg(not(feature = "zeroize"))]
+        {
+            esk
+        }
     }
 
     /// Decode and validate an expanded signing key from FIPS 204 Algorithm 25 bytes.
@@ -681,51 +983,8 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
     /// Note: prefer seed-based keys ([`ExpandedSigningKey::from_seed`]) for new code.
     #[inline(never)]
     pub fn try_from_expanded(enc: &ExpandedSigningKeyBytes<P>) -> Result<Self, Error> {
-        let mut esk = Self::zeroed();
-        let bytes = enc.as_slice();
-        let mut rho = [0u8; 32];
-        rho.copy_from_slice(&bytes[..32]);
-        esk.rho = B32::from(rho);
-        esk.k = B32::try_from(&bytes[32..64]).unwrap();
-        esk.tr = B64::try_from(&bytes[64..128]).unwrap();
-
-        let s1_off = 128;
-        let s2_off = s1_off + P::L * P::ETA_POLY_BYTES;
-        let t0_off = s2_off + P::K * P::ETA_POLY_BYTES;
-
-        let mut bad = 0u32;
-        for j in 0..P::L {
-            let p = &mut esk.s1_hat.as_mut()[j];
-            let sl = &bytes[s1_off + j * P::ETA_POLY_BYTES..s1_off + (j + 1) * P::ETA_POLY_BYTES];
-            if P::ETA == 2 {
-                bad |= packing::unpack_eta2_checked(sl, p);
-            } else {
-                bad |= packing::unpack_eta4_checked(sl, p);
-            }
-            simd::ntt(p);
-        }
-        for i in 0..P::K {
-            let p = &mut esk.s2_hat.as_mut()[i];
-            let sl = &bytes[s2_off + i * P::ETA_POLY_BYTES..s2_off + (i + 1) * P::ETA_POLY_BYTES];
-            if P::ETA == 2 {
-                bad |= packing::unpack_eta2_checked(sl, p);
-            } else {
-                bad |= packing::unpack_eta4_checked(sl, p);
-            }
-            simd::ntt(p);
-        }
-        if bad != 0 {
-            return Err(Error::new());
-        }
-        for i in 0..P::K {
-            let p = &mut esk.t0_hat.as_mut()[i];
-            let sl = &bytes[t0_off + i * 416..t0_off + (i + 1) * 416];
-            packing::unpack_t0(sl, p);
-            simd::ntt(p);
-        }
-
-        expand_a_into::<P>(&rho, esk.a_hat.as_mut());
-        Ok(esk)
+        Self::validate_expanded_inner(enc)?;
+        Ok(Self::from_valid_expanded(enc))
     }
 
     /// DEPRECATED: decode an expanded signing key from FIPS 204 Algorithm 25 bytes.
@@ -736,15 +995,13 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
     #[inline(never)]
     #[must_use]
     pub fn from_expanded(enc: &ExpandedSigningKeyBytes<P>) -> Self {
-        Self::try_from_expanded(enc)
-            .expect("invalid expanded signing key: s1/s2 coefficient out of range")
+        Self::validate_expanded_inner(enc)
+            .expect("invalid expanded signing key: s1/s2 coefficient out of range");
+        Self::from_valid_expanded(enc)
     }
 
-    /// DEPRECATED: encode an expanded signing key to FIPS 204 Algorithm 24 bytes.
-    #[deprecated(since = "0.1.0", note = "use `SigningKey::to_seed` instead")]
-    #[must_use]
-    pub fn to_expanded(&self) -> ExpandedSigningKeyBytes<P> {
-        let mut out = ExpandedSigningKeyBytes::<P>::default();
+    #[inline(never)]
+    fn to_expanded_into(&self, out: &mut ExpandedSigningKeyBytes<P>) {
         let bytes = out.as_mut_slice();
         bytes[..32].copy_from_slice(self.rho.as_slice());
         bytes[32..64].copy_from_slice(self.k.as_slice());
@@ -780,7 +1037,24 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
             simd::inv_ntt_std(&mut p);
             packing::pack_t0(&p, &mut bytes[t0_off + i * 416..t0_off + (i + 1) * 416]);
         }
-        out
+    }
+
+    /// DEPRECATED: encode an expanded signing key to FIPS 204 Algorithm 24 bytes.
+    #[deprecated(since = "0.1.0", note = "use `SigningKey::to_seed` instead")]
+    #[inline(never)]
+    #[must_use]
+    pub fn to_expanded(&self) -> ExpandedSigningKeyBytes<P> {
+        let mut out = Scratch::new(ExpandedSigningKeyBytes::<P>::default());
+        self.to_expanded_into(&mut out);
+        #[cfg(feature = "zeroize")]
+        {
+            scrub_stack::<IMPORT_SCRUB_BYTES>();
+            (*out).clone()
+        }
+        #[cfg(not(feature = "zeroize"))]
+        {
+            out.0
+        }
     }
 }
 

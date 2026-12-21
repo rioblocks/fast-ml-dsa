@@ -45,15 +45,15 @@ pub(crate) mod private {
         const W1_VEC_BYTES: usize;
 
         /// Inline fixed-size vector of `K` polynomials (64-byte aligned).
-        type VecK: AsRef<[Poly]> + AsMut<[Poly]> + Clone + Debug + PartialEq + Eq;
+        type VecK: AsRef<[Poly]> + AsMut<[Poly]> + Copy + Clone + Debug + PartialEq + Eq;
         /// Inline fixed-size vector of `L` polynomials (64-byte aligned).
-        type VecL: AsRef<[Poly]> + AsMut<[Poly]> + Clone + Debug + PartialEq + Eq;
+        type VecL: AsRef<[Poly]> + AsMut<[Poly]> + Copy + Clone + Debug + PartialEq + Eq;
         /// Inline fixed-size `K x L` matrix of NTT polynomials stored row-major.
-        type MatKL: AsRef<[Poly]> + AsMut<[Poly]> + Clone + Debug + PartialEq + Eq;
+        type MatKL: AsRef<[Poly]> + AsMut<[Poly]> + Copy + Clone + Debug + PartialEq + Eq;
         /// Inline fixed-size packed `t1` buffer (`K * 320` bytes).
-        type T1Packed: AsRef<[u8]> + AsMut<[u8]> + Clone + Debug + PartialEq + Eq;
+        type T1Packed: AsRef<[u8]> + AsMut<[u8]> + Copy + Clone + Debug + PartialEq + Eq;
         /// Inline fixed-size packed `w1` buffer (`K * W1_POLY_BYTES` bytes).
-        type W1Packed: AsRef<[u8]> + AsMut<[u8]> + Clone + Debug + PartialEq + Eq;
+        type W1Packed: AsRef<[u8]> + AsMut<[u8]> + Copy + Clone + Debug + PartialEq + Eq;
 
         fn zero_vec_k() -> Self::VecK;
         fn zero_vec_l() -> Self::VecL;

@@ -26,6 +26,34 @@ use pkcs8::{
 const SEED_TAG_NUMBER: TagNumber = TagNumber(0);
 type SeedString<'a> = ContextSpecific<&'a OctetStringRef>;
 
+#[inline(never)]
+fn parse_pkcs8_seed_into<P>(
+    private_key_info: PrivateKeyInfoRef<'_>,
+    out_seed: &mut crate::Seed,
+) -> Result<()>
+where
+    P: MlDsaParams + AssociatedAlgorithmIdentifier<Params = AnyRef<'static>>,
+{
+    private_key_info
+        .algorithm
+        .assert_algorithm_oid(P::ALGORITHM_IDENTIFIER.oid)?;
+
+    if private_key_info.algorithm.parameters.is_some() {
+        return Err(Error::ParametersMalformed);
+    }
+
+    let mut reader = der::SliceReader::new(private_key_info.private_key.as_bytes())?;
+    let seed_string =
+        SeedString::decode_implicit(&mut reader, SEED_TAG_NUMBER)?.ok_or(KeyError::Invalid)?;
+    let bytes = seed_string.value.as_bytes();
+    if bytes.len() != 32 {
+        return Err(KeyError::Invalid.into());
+    }
+    reader.finish()?;
+    out_seed.as_mut_slice().copy_from_slice(bytes);
+    Ok(())
+}
+
 impl AssociatedAlgorithmIdentifier for MlDsa44 {
     type Params = AnyRef<'static>;
 
@@ -85,28 +113,11 @@ where
 {
     type Error = Error;
 
+    #[inline(never)]
     fn try_from(private_key_info: PrivateKeyInfoRef<'_>) -> Result<Self> {
-        private_key_info
-            .algorithm
-            .assert_algorithm_oid(P::ALGORITHM_IDENTIFIER.oid)?;
-
-        if private_key_info.algorithm.parameters.is_some() {
-            return Err(Error::ParametersMalformed);
-        }
-
-        let mut reader = der::SliceReader::new(private_key_info.private_key.as_bytes())?;
-        let seed_string =
-            SeedString::decode_implicit(&mut reader, SEED_TAG_NUMBER)?.ok_or(KeyError::Invalid)?;
-        let seed = seed_string
-            .value
-            .as_bytes()
-            .try_into()
-            .map_err(|_| KeyError::Invalid)?;
-        #[cfg(feature = "zeroize")]
-        let seed = zeroize::Zeroizing::new(seed);
-        reader.finish()?;
-
-        Ok(SigningKey::from_seed(&seed))
+        let mut seed = crate::Seed::default();
+        parse_pkcs8_seed_into::<P>(private_key_info, &mut seed)?;
+        Ok(SigningKey::from_seed_and_wipe(&mut seed))
     }
 }
 
@@ -147,8 +158,11 @@ where
 {
     type Error = ::pkcs8::Error;
 
+    #[inline(never)]
     fn try_from(private_key_info: PrivateKeyInfoRef<'_>) -> Result<Self> {
-        SigningKey::try_from(private_key_info).map(|sk| sk.expanded_key().clone())
+        let mut seed = crate::Seed::default();
+        parse_pkcs8_seed_into::<P>(private_key_info, &mut seed)?;
+        Ok(ExpandedSigningKey::from_seed_and_wipe(&mut seed))
     }
 }
 

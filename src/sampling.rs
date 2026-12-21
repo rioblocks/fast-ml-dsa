@@ -35,14 +35,13 @@ fn rej_bounded_poly_fallback<const BLOCKS: usize, const BUF_LEN: usize>(
     mut filled: usize,
 ) {
     debug_assert_eq!(BUF_LEN, BLOCKS * SHAKE256_RATE);
-    #[cfg(feature = "zeroize")]
-    let mut dummy = Zeroizing::new([0u8; BUF_LEN]);
-    #[cfg(not(feature = "zeroize"))]
-    let mut dummy = [0u8; BUF_LEN];
-    let mut st =
-        keccak::scalar::shake256_66_squeeze_blocks::<BLOCKS>(rhop, nonce, dummy.as_mut_slice());
-    #[cfg(feature = "zeroize")]
-    drop(dummy);
+    let mut st = {
+        #[cfg(feature = "zeroize")]
+        let mut dummy = Zeroizing::new([0u8; BUF_LEN]);
+        #[cfg(not(feature = "zeroize"))]
+        let mut dummy = [0u8; BUF_LEN];
+        keccak::scalar::shake256_66_squeeze_blocks::<BLOCKS>(rhop, nonce, dummy.as_mut_slice())
+    };
     #[cfg(feature = "zeroize")]
     let mut block = Zeroizing::new([0u8; SHAKE256_RATE]);
     #[cfg(not(feature = "zeroize"))]

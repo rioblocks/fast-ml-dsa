@@ -603,33 +603,46 @@ mod pkcs8_der_mutations {
         FP: MlDsaParams + AssociatedAlgorithmIdentifier<Params = AnyRef<'static>>,
         MP: ml_dsa::MlDsaParams + AssociatedAlgorithmIdentifier<Params = AnyRef<'static>>,
     {
-        let f_sk_res = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            SigningKey::<FP>::from_pkcs8_der(der)
-        }));
-        assert!(f_sk_res.is_ok(), "{label}: fast SigningKey::from_pkcs8_der panicked");
-        let f_sk = f_sk_res.unwrap();
+        let f_sk: Option<[u8; 32]> = {
+            let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                SigningKey::<FP>::from_pkcs8_der(der).map(|k| {
+                    let mut out = [0u8; 32];
+                    out.copy_from_slice(k.to_seed().as_slice());
+                    out
+                })
+            }));
+            assert!(res.is_ok(), "{label}: fast SigningKey::from_pkcs8_der panicked");
+            res.unwrap().ok()
+        };
 
-        let f_esk_res = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            ExpandedSigningKey::<FP>::from_pkcs8_der(der)
-        }));
-        assert!(f_esk_res.is_ok(), "{label}: fast ExpandedSigningKey::from_pkcs8_der panicked");
-        let f_esk = f_esk_res.unwrap();
+        let f_esk: Option<Vec<u8>> = {
+            let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                ExpandedSigningKey::<FP>::from_pkcs8_der(der)
+                    .map(|k| k.to_expanded().as_slice().to_vec())
+            }));
+            assert!(res.is_ok(), "{label}: fast ExpandedSigningKey::from_pkcs8_der panicked");
+            res.unwrap().ok()
+        };
 
-        let m_sk = ml_dsa::SigningKey::<MP>::from_pkcs8_der(der);
-        let m_esk = ml_dsa::ExpandedSigningKey::<MP>::from_pkcs8_der(der);
+        let m_sk: Option<[u8; 32]> = ml_dsa::SigningKey::<MP>::from_pkcs8_der(der)
+            .ok()
+            .map(|k| {
+                let mut out = [0u8; 32];
+                out.copy_from_slice(k.to_seed().as_slice());
+                out
+            });
+        let m_esk: Option<Vec<u8>> = ml_dsa::ExpandedSigningKey::<MP>::from_pkcs8_der(der)
+            .ok()
+            .map(|k| k.to_expanded().as_slice().to_vec());
 
-        assert_eq!(f_sk.is_ok(), m_sk.is_ok(), "{label}: SigningKey Ok/Err mismatch");
-        assert_eq!(f_esk.is_ok(), m_esk.is_ok(), "{label}: ExpandedSigningKey Ok/Err mismatch");
+        assert_eq!(f_sk.is_some(), m_sk.is_some(), "{label}: SigningKey Ok/Err mismatch");
+        assert_eq!(f_esk.is_some(), m_esk.is_some(), "{label}: ExpandedSigningKey Ok/Err mismatch");
 
-        if let (Ok(fs), Ok(ms)) = (f_sk, m_sk) {
-            assert_eq!(fs.to_seed().as_slice(), ms.to_seed().as_slice(), "{label}: seed mismatch");
+        if let (Some(fs), Some(ms)) = (f_sk, m_sk) {
+            assert_eq!(fs, ms, "{label}: seed mismatch");
         }
-        if let (Ok(fe), Ok(me)) = (f_esk, m_esk) {
-            assert_eq!(
-                fe.to_expanded().as_slice(),
-                me.to_expanded().as_slice(),
-                "{label}: expanded key mismatch"
-            );
+        if let (Some(fe), Some(me)) = (f_esk, m_esk) {
+            assert_eq!(fe, me, "{label}: expanded key mismatch");
         }
     }
 
@@ -638,16 +651,22 @@ mod pkcs8_der_mutations {
         FP: MlDsaParams + AssociatedAlgorithmIdentifier<Params = AnyRef<'static>>,
         MP: ml_dsa::MlDsaParams + AssociatedAlgorithmIdentifier<Params = AnyRef<'static>>,
     {
-        let f_vk_res = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            VerifyingKey::<FP>::from_public_key_der(der)
-        }));
-        assert!(f_vk_res.is_ok(), "{label}: fast VerifyingKey::from_public_key_der panicked");
-        let f_vk = f_vk_res.unwrap();
+        let f_vk: Option<Vec<u8>> = {
+            let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                VerifyingKey::<FP>::from_public_key_der(der)
+                    .map(|k| k.encode().as_slice().to_vec())
+            }));
+            assert!(res.is_ok(), "{label}: fast VerifyingKey::from_public_key_der panicked");
+            res.unwrap().ok()
+        };
 
-        let m_vk = ml_dsa::VerifyingKey::<MP>::from_public_key_der(der);
-        assert_eq!(f_vk.is_ok(), m_vk.is_ok(), "{label}: VerifyingKey Ok/Err mismatch");
-        if let (Ok(fv), Ok(mv)) = (f_vk, m_vk) {
-            assert_eq!(fv.encode().as_slice(), mv.encode().as_slice(), "{label}: vk mismatch");
+        let m_vk: Option<Vec<u8>> = ml_dsa::VerifyingKey::<MP>::from_public_key_der(der)
+            .ok()
+            .map(|k| k.encode().as_slice().to_vec());
+
+        assert_eq!(f_vk.is_some(), m_vk.is_some(), "{label}: VerifyingKey Ok/Err mismatch");
+        if let (Some(fv), Some(mv)) = (f_vk, m_vk) {
+            assert_eq!(fv, mv, "{label}: vk mismatch");
         }
     }
 
@@ -656,12 +675,19 @@ mod pkcs8_der_mutations {
         FP: MlDsaParams + AssociatedAlgorithmIdentifier<Params = AnyRef<'static>>,
         MP: ml_dsa::MlDsaParams + AssociatedAlgorithmIdentifier<Params = AnyRef<'static>>,
     {
-        let sk = SigningKey::<FP>::from_seed(&Seed::from([0x5Au8; 32]));
-        let vk = sk.verifying_key();
-        let sk_der = sk.to_pkcs8_der().expect("encode pkcs8");
-        let pk_der = vk.to_public_key_der().expect("encode spki");
-        let sk_bytes = sk_der.as_bytes();
-        let pk_bytes = pk_der.as_bytes();
+        let (sk_bytes, pk_bytes, raw_pk) = {
+            let sk = SigningKey::<FP>::from_seed(&Seed::from([0x5Au8; 32]));
+            let vk = sk.verifying_key();
+            let sk_der = sk.to_pkcs8_der().expect("encode pkcs8");
+            let pk_der = vk.to_public_key_der().expect("encode spki");
+            (
+                sk_der.as_bytes().to_vec(),
+                pk_der.as_bytes().to_vec(),
+                vk.encode().as_slice().to_vec(),
+            )
+        };
+        let sk_bytes = sk_bytes.as_slice();
+        let pk_bytes = pk_bytes.as_slice();
 
         // 1. Valid baseline
         check_pkcs8_der::<FP, MP>(&format!("{name}_sk_valid"), sk_bytes);
@@ -726,19 +752,18 @@ mod pkcs8_der_mutations {
         check_spki_der::<FP, MP>(&format!("{name}_pk_trunc_last"), &pk_bytes[..pk_bytes.len() - 1]);
 
         // 9. Non-zero BitString unused bits in SPKI
-        let raw_pk = vk.encode();
         let mut spki = SubjectPublicKeyInfoRef::try_from(pk_bytes).unwrap();
         spki.subject_public_key = BitStringRef::new(1, raw_pk.as_slice()).unwrap();
         let der = spki.to_der().unwrap();
         check_spki_der::<FP, MP>(&format!("{name}_pk_unused_bits"), &der);
 
         // 10. Wrong SPKI key length (short by 1, long by 1)
-        let mut short_pk = raw_pk.as_slice().to_vec();
+        let mut short_pk = raw_pk.clone();
         short_pk.pop();
         spki.subject_public_key = BitStringRef::from_bytes(&short_pk).unwrap();
         check_spki_der::<FP, MP>(&format!("{name}_pk_short"), &spki.to_der().unwrap());
 
-        let mut long_pk = raw_pk.as_slice().to_vec();
+        let mut long_pk = raw_pk.clone();
         long_pk.push(0x00);
         spki.subject_public_key = BitStringRef::from_bytes(&long_pk).unwrap();
         check_spki_der::<FP, MP>(&format!("{name}_pk_long"), &spki.to_der().unwrap());
@@ -776,15 +801,23 @@ mod pkcs8_der_mutations {
 
     #[test]
     fn mutated_pkcs8_and_spki_match_upstream() {
-        let sk44 = SigningKey::<MlDsa44>::from_seed(&Seed::from([0x5Au8; 32]));
-        let sk65 = SigningKey::<MlDsa65>::from_seed(&Seed::from([0x5Au8; 32]));
-        let sk44_der = sk44.to_pkcs8_der().unwrap();
-        let pk44_der = sk44.verifying_key().to_public_key_der().unwrap();
-        let sk65_der = sk65.to_pkcs8_der().unwrap();
-        let pk65_der = sk65.verifying_key().to_public_key_der().unwrap();
+        let (sk44_der, pk44_der) = {
+            let sk = SigningKey::<MlDsa44>::from_seed(&Seed::from([0x5Au8; 32]));
+            (
+                sk.to_pkcs8_der().unwrap().as_bytes().to_vec(),
+                sk.verifying_key().to_public_key_der().unwrap().as_bytes().to_vec(),
+            )
+        };
+        let (sk65_der, pk65_der) = {
+            let sk = SigningKey::<MlDsa65>::from_seed(&Seed::from([0x5Au8; 32]));
+            (
+                sk.to_pkcs8_der().unwrap().as_bytes().to_vec(),
+                sk.verifying_key().to_public_key_der().unwrap().as_bytes().to_vec(),
+            )
+        };
 
-        run_der_suite::<MlDsa44, ml_dsa::MlDsa44>("mldsa44", sk65_der.as_bytes(), pk65_der.as_bytes());
-        run_der_suite::<MlDsa65, ml_dsa::MlDsa65>("mldsa65", sk44_der.as_bytes(), pk44_der.as_bytes());
-        run_der_suite::<MlDsa87, ml_dsa::MlDsa87>("mldsa87", sk44_der.as_bytes(), pk44_der.as_bytes());
+        run_der_suite::<MlDsa44, ml_dsa::MlDsa44>("mldsa44", &sk65_der, &pk65_der);
+        run_der_suite::<MlDsa65, ml_dsa::MlDsa65>("mldsa65", &sk44_der, &pk44_der);
+        run_der_suite::<MlDsa87, ml_dsa::MlDsa87>("mldsa87", &sk44_der, &pk44_der);
     }
 }

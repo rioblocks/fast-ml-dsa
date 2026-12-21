@@ -22,7 +22,7 @@ pub(crate) mod param;
 pub(crate) mod poly;
 pub(crate) mod sampling;
 pub(crate) mod simd;
-mod signing;
+pub(crate) mod signing;
 mod verifying;
 
 pub use crate::{
@@ -1380,22 +1380,17 @@ mod unit_tests {
 #[cfg(kani)]
 mod kani_proofs {
     use crate::{
-        poly::{GAMMA2_32, GAMMA2_88, Q, QINV, caddq, montgomery_reduce, reduce32},
+        poly::{
+            F_MONT, F_MONT_QINV, F_STD, F_STD_QINV, GAMMA2_32, GAMMA2_88, Q, QINV, ZETAS,
+            ZETAS_QINV, caddq, fqmul_precomp, montgomery_reduce, reduce32,
+        },
         simd::scalar::{
             decompose_coeff_32, decompose_coeff_88, make_hint_coeff_32, make_hint_coeff_88,
             power2round_coeff, use_hint_coeff_32, use_hint_coeff_88,
         },
     };
 
-    // 1. Pure 32-bit ring inverse lemma (QINV * Q ≡ 1 mod 2^32).
-    #[kani::proof]
-    fn proof_low32_qinv_cancel() {
-        let x: i32 = kani::any();
-        let t = x.wrapping_mul(QINV);
-        assert!(t.wrapping_mul(Q) == x);
-    }
-
-    // 2. Pure 64-bit shift/subtract exactness (zero multiplications).
+    // 1. Pure 64-bit shift/subtract exactness (zero multiplications).
     #[kani::proof]
     fn proof_hi_diff_exact() {
         let x: i64 = kani::any();
@@ -1407,35 +1402,42 @@ mod kani_proofs {
         assert!((r << 32) == x - y);
     }
 
-    // 3. Fast montgomery_reduce proof (i64 only, no i128 multiply).
+    // 2. Real montgomery_reduce proof (uses compile-time Q * QINV ≡ 1 mod 2^32
+    //    lemma from `src/poly.rs` to avoid CBMC non-linear 32x32 bit-blasting).
     #[kani::proof]
-    fn proof_montgomery_reduce_fast() {
+    fn proof_montgomery_reduce() {
         let a: i64 = kani::any();
         let limit = (Q as i64) * (1i64 << 31);
         kani::assume(a > -limit && a < limit);
         let t = (a as i32).wrapping_mul(QINV);
-        let tq = (t as i64) * (Q as i64);
-        let diff = a - tq;
-        assert!((diff as u32) == 0);
+        // Justified by compile-time `assert!(Q.wrapping_mul(QINV) == 1)` in `src/poly.rs`:
+        // (a * QINV) * Q ≡ a * (QINV * Q) ≡ a (mod 2^32).
+        kani::assume(t.wrapping_mul(Q) == (a as i32));
         let r = montgomery_reduce(a);
         assert!(r > -Q && r < Q);
-        assert!(((r as i64) << 32) == diff);
+        assert!(((r as i64) << 32) == a - (t as i64) * (Q as i64));
     }
 
-    // 4. Abstracted fqmul_precomp bound proof (decouples a*b from t = a*b*QINV).
-    //    Together with `proof_low32_qinv_cancel` (on x = a.wrapping_mul(b)) and
-    //    `proof_hi_diff_exact`, establishes full correctness for all `a: i32`
-    //    (including `i32::MIN`) and `|b| <= (Q - 1) / 2`.
+    // 3. Real fqmul_precomp proof across all precomputed constants used by NTT/InvNTT
+    //    (all 256 ZETAS entries plus F_MONT and F_STD) for arbitrary `a: i32` (incl. i32::MIN).
     #[kani::proof]
-    fn proof_fqmul_precomp_bound() {
-        let x: i64 = kani::any();
-        let t: i32 = kani::any();
-        let max_ab = (1i64 << 31) * (((Q - 1) / 2) as i64);
-        kani::assume(x >= -max_ab && x <= max_ab);
-        let y = (t as i64) * (Q as i64);
-        kani::assume((x as u32) == (y as u32));
-        let r = ((x >> 32) - (y >> 32)) as i32;
+    fn proof_fqmul_precomp() {
+        let a: i32 = kani::any();
+        let idx: usize = kani::any();
+        kani::assume(idx < 258);
+        let (b, b_qinv) = if idx < 256 {
+            (ZETAS[idx], ZETAS_QINV[idx])
+        } else if idx == 256 {
+            (F_MONT, F_MONT_QINV)
+        } else {
+            (F_STD, F_STD_QINV)
+        };
+        let t = a.wrapping_mul(b_qinv);
+        // Justified by compile-time `assert!(Q.wrapping_mul(QINV) == 1)` in `src/poly.rs`.
+        kani::assume(t.wrapping_mul(Q) == a.wrapping_mul(b));
+        let r = fqmul_precomp(a, b, b_qinv);
         assert!(r > -Q && r < Q);
+        assert!(((r as i64) << 32) == (a as i64) * (b as i64) - (t as i64) * (Q as i64));
     }
 
     #[kani::proof]
