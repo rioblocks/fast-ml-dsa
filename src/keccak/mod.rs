@@ -6,7 +6,7 @@ pub(crate) mod scalar;
 pub(crate) mod avx2;
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
 pub(crate) mod avx512;
-#[cfg(all(feature = "simd", target_arch = "aarch64"))]
+#[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
 pub(crate) mod neon;
 
 #[allow(unused_imports)]
@@ -49,19 +49,15 @@ pub(crate) fn shake128_34_x8_5blk(
             return;
         }
     }
-    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
     {
         let mut idx = 0usize;
         while idx < active {
             let cnt = (active - idx).min(2);
             let mut sr2 = [(0u8, 0u8); 2];
             sr2[..cnt].copy_from_slice(&sr[idx..idx + cnt]);
-            let mut out2 = [[0u8; 5 * SHAKE128_RATE]; 2];
-            // SAFETY: NEON is baseline on aarch64.
-            unsafe { neon::shake128_34_x2_5blk(rho, &sr2, &mut out2, cnt) };
-            for l in 0..cnt {
-                outs[idx + l] = out2[l];
-            }
+            // SAFETY: NEON is baseline on aarch64 and `outs[idx..idx + cnt]` has length `cnt <= 2`.
+            unsafe { neon::shake128_34_x2_5blk(rho, &sr2, &mut outs[idx..idx + cnt], cnt) };
             idx += cnt;
         }
         return;
@@ -111,13 +107,14 @@ pub(crate) fn shake256_66_x8_blocks<const BLOCKS: usize, const BUF_LEN: usize>(
             return;
         }
     }
-    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
     {
         let mut idx = 0usize;
         while idx < active {
             let cnt = (active - idx).min(2);
             let mut n2 = [0u16; 2];
             n2[..cnt].copy_from_slice(&nonces[idx..idx + cnt]);
+            // SAFETY: NEON is baseline on aarch64 and `outs[idx..idx + cnt]` has length `cnt <= 2`.
             unsafe {
                 neon::shake256_66_x2_blocks::<BLOCKS, BUF_LEN>(
                     rhop,
