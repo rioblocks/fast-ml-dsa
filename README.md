@@ -5,14 +5,14 @@ High-performance, zero-allocation, pure-Rust implementation of **FIPS 204 ML-DSA
 ## Highlights
 
 - **Pure Rust, `#![no_std]`**: Zero C or external assembly FFI.
-- **Safe scalar core**: `#![cfg_attr(not(feature = "simd"), forbid(unsafe_code))]`. Disabling the `simd` feature produces a 100% safe, branchless scalar implementation behind an isolated `src/simd/scalar.rs` seam suitable for formal verification tooling (Kani, Verus, hax).
+- **Safe scalar core**: `#![cfg_attr(not(feature = "simd"), forbid(unsafe_code))]`. Disabling the `simd` feature produces a 100% safe scalar implementation behind an isolated `src/simd/scalar.rs` seam suitable for formal verification tooling (Kani, Verus, hax). Note that standard FIPS 204 rejection sampling, `SampleInBall`, hint packing, and the signing abort loop are data-dependent (see [Security](#security)).
 - **Runtime-dispatched `core::arch` SIMD**:
-  - `x86_64` **AVX-512** (`avx512f`, `avx512vl`, `avx512dq`, `avx512bw`): 16-lane register-resident NTT/InvNTT across all 8 layers, branchless `decompose`/`make_hint`/`use_hint`/`power2round`/`chknorm`, `vpcompressd` rejection sampling, and 8-way `vpternlogq` + `vprolq` Keccak-f[1600].
-  - `x86_64` **AVX2**: 8-lane NTT/InvNTT and polynomial kernels plus 4-way Keccak-f[1600].
-  - `aarch64` **NEON**: 2-way Keccak-f[1600] and partial polynomial kernels (see [Verification Scope](#verification-scope)).
+  - `x86_64` **AVX-512** (`avx512f`, `avx512vl`, `avx512dq`, `avx512bw`): 16-lane register-resident NTT/InvNTT across all 8 layers, branch-free `decompose`/`power2round`/`chknorm` and `make_hint` predicate, `vpcompressd` rejection sampling, and 8-way `vpternlogq` + `vprolq` Keccak-f[1600].
+  - `x86_64` **AVX2**: 8-lane register-resident NTT/InvNTT, polynomial, rejection-sampling (`rej_uniform`, `rej_eta2`, `rej_eta4`), and bit-packing kernels (zero `vpgatherdd`), plus 4-way Keccak-f[1600].
+  - `aarch64` **NEON**: complete backend including NTT/InvNTT, polynomial kernels, 2-way Keccak-f[1600], and its own differential test (`neon_matches_scalar_bit_for_bit`); verified under `qemu-aarch64` emulation (not yet executed on physical ARM hardware — see [Verification Scope](#verification-scope)).
   - Dispatched automatically at runtime via `cpufeatures` — no `-C target-cpu=native` required.
 - **Zero heap allocations**: Flat `#[repr(C, align(64))]` inline storage across keys, signatures, and scratch buffers. Eliminates duplicate unpacked `s1`/`s2`/`t0` and `A_hat` clones, and fits inside a 512 KB thread stack even at `opt-level = 0`.
-- **Constant-time arithmetic on secret paths**: Zero `div`/`idiv` instructions in the compiled release library. Uses Barrett/Montgomery reductions, branchless `decompose`, `power2round`, and 3-comparison `make_hint`, paired with standard FIPS 204 early-reject on `||z||_∞ >= γ₁ - β`.
+- **Division-free arithmetic**: `0 div`/`idiv` instructions across release builds (with and without `simd`). Uses Montgomery/Barrett reductions, branch-free `decompose`, `power2round`, `chknorm`, and `make_hint` predicate; see [Security](#security) for what is constant-time vs. variable-time by design.
 - **Streaming zero-allocation cold verification**: `VerifyingKey::verify_encoded` and `verify_encoded_mu` verify directly from wire bytes without ever storing the `K × L` matrix `A_hat`, batching `ExpandA` across rows in full groups of 8 (2 Keccak-x8 calls for ML-DSA-44, 4 for ML-DSA-65, 7 for ML-DSA-87).
 
 ## Quickstart
@@ -29,6 +29,9 @@ let seed = Seed::from([0x42u8; 32]);
 let sk = SigningKey::<MlDsa65>::from_seed(&seed);
 let vk: VerifyingKey<MlDsa65> = sk.verifying_key();
 
+// Note: Signer::try_sign / sign is deterministic with an empty context.
+// For FIPS 204-recommended hedged signing, use ExpandedSigningKey::sign_randomized
+// or the RandomizedSigner trait (see Security section below).
 let sig = sk.sign(b"hello fips 204");
 assert!(vk.verify(b"hello fips 204", &sig).is_ok());
 ```
@@ -39,8 +42,8 @@ assert!(vk.verify(b"hello fips 204", &sig).is_ok());
 use fast_ml_dsa::{MlDsa65, Seed, SigningKey, VerifyingKey};
 
 let seed = Seed::from([0x42u8; 32]);
-let (pk_bytes, _sk) = SigningKey::<MlDsa65>::generate_keypair_encoded(&seed);
-let sig = _sk.expanded_key().sign_deterministic(b"message", b"context").unwrap();
+let (pk_bytes, sk) = SigningKey::<MlDsa65>::generate_keypair_encoded(&seed);
+let sig = sk.expanded_key().sign_deterministic(b"message", b"context").unwrap();
 let sig_bytes = sig.encode();
 
 // Cold verification directly from wire bytes without expanding/storing A_hat:
@@ -56,22 +59,78 @@ assert!(VerifyingKey::<MlDsa65>::verify_encoded(
 
 | Feature | Default | Description |
 |---|---|---|
-| `simd` | Yes | Enables runtime-dispatched pure-Rust `core::arch` SIMD via `cpufeatures`. Disable for `#![forbid(unsafe_code)]`. |
-| `alloc` | Yes | Enables `alloc`-backed trait integrations (`hybrid-array/alloc`, `pkcs8?/alloc`, `signature/alloc`). Core algorithms never allocate. |
+| `simd` | Yes | Enables runtime-dispatched pure-Rust `core::arch` SIMD via `cpufeatures` (on `x86_64`). Disable for `#![forbid(unsafe_code)]`. |
+| `alloc` | Yes | Enables `alloc`-backed trait integrations (`hybrid-array/alloc`, `pkcs8?/alloc`, `signature/alloc`, `zeroize?/alloc`). Core algorithms never allocate. |
 | `getrandom` | Yes | Enables OS-CSPRNG helpers (`common/getrandom`, implies `rand_core`). |
 | `pkcs8` | Yes | Enables PKCS#8 / SPKI key encoding and decoding matching `ml-dsa` v0.1.3. |
+| `zeroize` | Yes\* | Zeroizes secret key material, Keccak sponge states, and temporary sampling/signing buffers on drop/exit (including panic-safe `Zeroizing` drop guards). |
 | `rand_core` | No (via `getrandom`) | Enables `Generate` and randomized signing with caller-supplied RNGs. |
-| `zeroize` | No | Zeroizes secret key material and temporary sampling buffers on drop/exit. |
+
+\* `zeroize` is off at audited commit `1d5e2b4` and **enabled by default** in the upcoming hardening merge (see [Security](#security)).
 
 - **MSRV**: Rust **1.89** (required for stabilized AVX-512 intrinsics such as `_mm512_ternarylogic_epi64` and `_mm512_rol_epi64` under `simd`).
 
 ## Benchmarks
 
-Measured on **AMD Ryzen 9 9950X3D** (Zen 5, AVX-512F/VL/DQ/BW, Windows, `rustc 1.100.0`) using [`benches/compare.rs`](benches/compare.rs) over the same 64-message deterministic corpus profiled in [`baseline-prof/BASELINE_PROFILE.md`](baseline-prof/BASELINE_PROFILE.md) (median latency in microseconds).
+Full methodology, baseline-vs-post-merge deltas, primitive microbenchmarks, and raw JSON references are documented in [`BENCHMARK_REPORT.md`](BENCHMARK_REPORT.md). All ratios below are `other / fast` (>1.00× means `fast-ml-dsa` is faster).
 
-> Note: Benchmark runs were executed on a shared workstation with moderate background load; all three crates (`fast-ml-dsa`, `ml-dsa 0.1.3`, `libcrux-ml-dsa 0.0.13`) were measured back-to-back inside the same binary.
+All 4 engines (`fast-ml-dsa`, PQCA `mldsa-native v2.1.0`, `libcrux-ml-dsa 0.0.13`, and `ml-dsa 0.1.3`) passed **64/64 byte-for-byte parity** on `pk`, `sk`, deterministic `sig`, and verification across ML-DSA-44, ML-DSA-65, and ML-DSA-87 on both Linux hosts.
 
-### Portable Build (default features, zero `RUSTFLAGS`, runtime AVX-512 dispatch)
+### Bare-Metal Linux AVX2: Intel Core i7-9750H (Coffee Lake, `taskset -c 0`)
+
+Zero-steal bare-metal benchmark of commit `1d5e2b4` pinned to CPU 0 (`Intel Core i7-9750H @ 2.60GHz`, AVX2/FMA/BMI1/BMI2, no AVX-512, Linux `7.0.0-48-generic`, `rustc 1.99.1`, `gcc 15.2.0`, median µs).
+
+#### Native Release (`RUSTFLAGS="-C target-cpu=native"`, `taskset -c 0`)
+
+| Level | Operation | `fast-ml-dsa` | `mldsa-native v2.1.0` | `fast` vs `native` | `libcrux 0.0.13` | `fast` vs `libcrux` | `ml-dsa 0.1.3` | `fast` vs `ml-dsa` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| ML-DSA-44 | `keygen_from_seed` | **27.09 µs** | 21.86 µs | 0.81× | 25.56 µs | 0.94× | 78.85 µs | 2.91× |
+| ML-DSA-44 | `keygen_encoded` | **32.59 µs** | 21.86 µs | 0.67× | 25.56 µs | 0.78× | 102.40 µs | 3.14× |
+| ML-DSA-44 | `sign_cold_expanded` | **72.83 µs** | 70.87 µs | 0.97× | 83.81 µs | 1.15× | 337.53 µs | 4.63× |
+| ML-DSA-44 | `verify_cold_wire` | **24.15 µs** | 24.24 µs | **1.00×** | 27.58 µs | 1.14× | 77.66 µs | 3.22× |
+| ML-DSA-65 | `keygen_from_seed` | **40.65 µs** | 38.69 µs | 0.95× | 43.28 µs | 1.06× | 143.78 µs | 3.54× |
+| ML-DSA-65 | `keygen_encoded` | **50.18 µs** | 38.69 µs | 0.77× | 43.28 µs | 0.86× | 183.96 µs | 3.67× |
+| ML-DSA-65 | `sign_cold_expanded` | **111.38 µs** | 107.18 µs | 0.96× | 130.22 µs | 1.17× | 520.84 µs | 4.68× |
+| ML-DSA-65 | `verify_cold_wire` | **45.08 µs** | 39.33 µs | 0.87× | 43.41 µs | 0.96× | 124.85 µs | 2.77× |
+| ML-DSA-87 | `keygen_from_seed` | **69.53 µs** | 62.33 µs | 0.90× | 70.53 µs | 1.01× | 211.98 µs | 3.05× |
+| ML-DSA-87 | `keygen_encoded` | **80.78 µs** | 62.33 µs | 0.77× | 70.53 µs | 0.87× | 267.71 µs | 3.31× |
+| ML-DSA-87 | `sign_cold_expanded` | **147.21 µs** | 127.97 µs | 0.87× | 173.15 µs | 1.18× | 644.57 µs | 4.38× |
+| ML-DSA-87 | `verify_cold_wire` | **63.74 µs** | 56.75 µs | 0.89× | 68.00 µs | 1.07× | 197.48 µs | 3.10× |
+
+#### Portable Release (runtime AVX2 dispatch, `-march=x86-64`, `taskset -c 0`)
+
+| Level | Operation | `fast-ml-dsa` | `mldsa-native v2.1.0` | `fast` vs `native` | `libcrux 0.0.13` | `fast` vs `libcrux` | `ml-dsa 0.1.3` | `fast` vs `ml-dsa` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| ML-DSA-44 | `keygen_from_seed` | **31.46 µs** | 22.42 µs | 0.71× | 35.07 µs | 1.11× | 97.26 µs | 3.09× |
+| ML-DSA-44 | `sign_cold_expanded` | **75.62 µs** | 73.77 µs | 0.98× | 106.06 µs | 1.40× | 426.24 µs | 5.64× |
+| ML-DSA-44 | `verify_cold_wire` | **27.15 µs** | 23.35 µs | 0.86× | 39.53 µs | 1.46× | 92.49 µs | 3.41× |
+| ML-DSA-65 | `keygen_from_seed` | **48.49 µs** | 39.42 µs | 0.81× | 64.96 µs | 1.34× | 180.58 µs | 3.72× |
+| ML-DSA-65 | `sign_cold_expanded` | **117.75 µs** | 107.05 µs | 0.91× | 162.87 µs | 1.38× | 644.07 µs | 5.47× |
+| ML-DSA-65 | `verify_cold_wire` | **42.79 µs** | 40.70 µs | 0.95× | 64.73 µs | 1.51× | 145.60 µs | 3.40× |
+| ML-DSA-87 | `keygen_from_seed` | **82.01 µs** | 62.43 µs | 0.76× | 103.06 µs | 1.26× | 257.47 µs | 3.14× |
+| ML-DSA-87 | `sign_cold_expanded` | **141.31 µs** | 128.19 µs | 0.91× | 216.83 µs | 1.53× | 804.49 µs | 5.69× |
+| ML-DSA-87 | `verify_cold_wire` | **68.64 µs** | 57.43 µs | 0.84× | 102.16 µs | 1.49× | 234.40 µs | 3.41× |
+
+In portable runtime-dispatch mode on bare-metal Coffee Lake AVX2, `fast-ml-dsa` beats `libcrux-ml-dsa 0.0.13` across **every cold op by 1.11×–1.53×** and `ml-dsa 0.1.3` by **3.09×–7.44×** (see [`BENCHMARK_REPORT.md` §7](BENCHMARK_REPORT.md) for warm ops, `keygen_encoded`, p95 latencies, and primitive microbenchmarks).
+
+### Cloud Linux AVX2: Google Colab Broadwell (`Intel Xeon @ 2.20GHz`)
+
+Uncontended native-release (`-C target-cpu=native`) 4-engine highlights on commit `1d5e2b4` (Linux `6.6.159+`, `rustc 1.100.1`, `gcc 13.3.0`; rows tagged `vCPU steal` in the shared VM run are omitted here — full table in [`BENCHMARK_REPORT.md` §4](BENCHMARK_REPORT.md)):
+
+| Level | Operation | `fast-ml-dsa` | `mldsa-native v2.1.0` | `fast` vs `native` | `libcrux 0.0.13` | `fast` vs `libcrux` | `ml-dsa 0.1.3` | `fast` vs `ml-dsa` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| ML-DSA-44 | `sign_cold_expanded` | **112.14 µs** | 110.63 µs | 0.99× | 130.93 µs | 1.17× | 524.92 µs | 4.68× |
+| ML-DSA-44 | `verify_cold_wire` | **38.29 µs** | 37.97 µs | 0.99× | 42.19 µs | 1.10× | 119.35 µs | 3.12× |
+| ML-DSA-65 | `keygen_from_seed` | **64.50 µs** | 62.19 µs | 0.96× | 68.08 µs | 1.06× | 225.64 µs | 3.50× |
+| ML-DSA-65 | `sign_cold_expanded` | **175.40 µs** | 166.81 µs | 0.95× | 198.32 µs | 1.13× | 791.19 µs | 4.51× |
+| ML-DSA-87 | `sign_cold_expanded` | **214.52 µs** | 215.08 µs | **1.00×** | 265.43 µs | 1.24× | 990.01 µs | 4.61× |
+| ML-DSA-87 | `verify_cold_wire` | **106.47 µs** | 93.40 µs | 0.88× | 107.06 µs | 1.01× | 309.01 µs | 2.90× |
+
+### Zen 5 AVX-512 (`AMD Ryzen 9 9950X3D`, Windows, `rustc 1.100.0`)
+
+Measured using [`benches/compare.rs`](benches/compare.rs) over the same 64-message deterministic corpus profiled in [`baseline-prof/BASELINE_PROFILE.md`](baseline-prof/BASELINE_PROFILE.md) (median µs; shared workstation with moderate background load; all three crates measured back-to-back in the same binary).
+
+#### Portable Build (default features, zero `RUSTFLAGS`, runtime AVX-512 dispatch)
 
 | Operation | ML-DSA-44 (`fast` / `ml-dsa` / `libcrux`) | ML-DSA-65 (`fast` / `ml-dsa` / `libcrux`) | ML-DSA-87 (`fast` / `ml-dsa` / `libcrux`) |
 |---|---|---|---|
@@ -86,7 +145,7 @@ Measured on **AMD Ryzen 9 9950X3D** (Zen 5, AVX-512F/VL/DQ/BW, Windows, `rustc 1
 | `sig_decode` | **0.42 µs** / 10.18 µs (24.4×) | **0.44 µs** / 11.16 µs (25.3×) | **0.59 µs** / 15.48 µs (26.1×) |
 | `round_trip` (64-avg) | **60.23 µs** / 555.43 µs (9.22×) | **56.54 µs** / 725.79 µs (12.84×) | **70.42 µs** / 868.97 µs (12.34×) |
 
-### Native Build (`-C target-cpu=native`)
+#### Native Build (`-C target-cpu=native`)
 
 | Operation | ML-DSA-44 (`fast` / `ml-dsa` / `libcrux`) | ML-DSA-65 (`fast` / `ml-dsa` / `libcrux`) | ML-DSA-87 (`fast` / `ml-dsa` / `libcrux`) |
 |---|---|---|---|
@@ -101,19 +160,6 @@ Measured on **AMD Ryzen 9 9950X3D** (Zen 5, AVX-512F/VL/DQ/BW, Windows, `rustc 1
 | `sig_decode` | **0.50 µs** / 10.38 µs (20.8×) | **0.59 µs** / 14.01 µs (23.7×) | **0.55 µs** / 15.36 µs (27.9×) |
 | `round_trip` (64-avg) | **54.55 µs** / 521.56 µs (9.56×) | **67.09 µs** / 711.87 µs (10.61×) | **72.74 µs** / 1071.07 µs (14.73×) |
 
-### Safe Scalar-Only Build (`--no-default-features --features getrandom`, `#![forbid(unsafe_code)]`)
-
-*(Captured prior to the `expand_a_mul_acc_sub` row-straddling Keccak batching update.)*
-
-| Operation | ML-DSA-44 (`fast` vs `ml-dsa`) | ML-DSA-65 (`fast` vs `ml-dsa`) | ML-DSA-87 (`fast` vs `ml-dsa`) |
-|---|---|---|---|
-| `keygen_from_seed` | 144.66 µs / 136.44 µs (0.94×) | 146.01 µs / 184.51 µs (1.26×) | 280.62 µs / 362.43 µs (1.29×) |
-| `sign_warm` (64-avg) | 256.50 µs / 477.30 µs (1.86×) | 328.68 µs / 629.97 µs (1.92×) | 374.04 µs / 675.57 µs (1.81×) |
-| `verify_warm` (64-avg) | 21.03 µs / 33.23 µs (1.58×) | 50.04 µs / 83.26 µs (1.66×) | 37.55 µs / 76.71 µs (2.04×) |
-| `verify_cold_stream` | 48.54 µs / 71.19 µs (1.47×) | 142.48 µs / 203.79 µs (1.43×) | 190.33 µs / 293.61 µs (1.54×) |
-| `sig_encode` | 0.02 µs / 7.55 µs (363.6×) | 0.03 µs / 14.67 µs (474.2×) | 0.03 µs / 13.33 µs (388.6×) |
-| `sig_decode` | 0.99 µs / 14.25 µs (14.4×) | 1.34 µs / 18.25 µs (13.7×) | 1.38 µs / 17.53 µs (12.7×) |
-
 ### Heap Allocations (`examples/alloc_check.rs`)
 
 | Operation | `ml-dsa` v0.1.3 (44 / 65 / 87) | `fast-ml-dsa` (44 / 65 / 87) |
@@ -124,28 +170,105 @@ Measured on **AMD Ryzen 9 9950X3D** (Zen 5, AVX-512F/VL/DQ/BW, Windows, `rustc 1
 | `Signature::decode` | 2 allocs (5–9 KB) | **0 / 0 / 0 allocs** |
 | `verify_with_context` / `verify_encoded` | 0 | **0 / 0 / 0 allocs** |
 
+## Security
+
+To report a security vulnerability privately, see [`SECURITY.md`](SECURITY.md).
+
+### Timing Behavior (Constant-Time vs. Variable-Time by Design)
+
+What source review and release assembly inspection confirmed:
+- Zero `div`/`idiv` instructions on any path (Montgomery and Barrett arithmetic throughout).
+- Branch-free `decompose`, `power2round`, `chknorm`, and `make_hint` predicate.
+- No secret-indexed memory access in the NTT, InvNTT, or pointwise kernels.
+- Constant-time key and challenge equality comparisons via `ctutils::CtEq`.
+- Redacted `Debug` output for secret keys.
+
+What is **variable-time by design** (standard FIPS 204 Fiat-Shamir-with-Aborts, as in the reference implementation):
+- Number of signing rejection-sampling iterations.
+- Rejection samplers (`rej_uniform`, `rej_eta2`, `rej_eta4`): the scalar path branches per candidate; the AVX2 path indexes a lookup table by the accept mask; the AVX-512 path uses `vpcompressd` with loop iteration count proportional to rejection count.
+- `SampleInBall` and sparse hint-index compaction (`make_hint` appends indices conditionally).
+- Early exits between rejection checks on rejected signing iterations.
+
+No statistical timing test (`dudect`, `ctgrind`, or similar) has been run against this crate yet, and physical side channels (power, EM, fault injection) are out of scope.
+
+### Secret Wiping (`zeroize`)
+
+At audited revision `1d5e2b4`, `zeroize` is opt-in. In the upcoming hardening merge, `zeroize` is **enabled by default**, wiping key structs, Keccak sponge states, and temporary signing/sampling/PKCS#8 buffers using `zeroize::Zeroizing` and stack `Drop` guards so buffers are cleared even on panic unwind.
+
+**Caveat:** As with any Rust crate, `zeroize` cannot guarantee clearing of caller-saved CPU/SIMD registers (`zmm`, `ymm`, `v`) or compiler-spilled stack copies without target-specific assembly barriers.
+
+### Deterministic vs. Hedged Signing
+
+Like upstream `ml-dsa` v0.1.3, `Signer::try_sign` (and `sign`) signs **deterministically** with an empty context string. **FIPS 204 recommends the hedged (randomized) variant as the default** because deterministic signing is more exposed to fault attacks. Prefer:
+- `ExpandedSigningKey::sign_randomized`
+- `ExpandedSigningKey::sign_mu_randomized`
+- the `RandomizedSigner` / `RandomizedMultipartSigner` / `RandomizedDigestSigner` traits
+
+### Nonce Exhaustion Panics
+
+The infallible signing methods `ExpandedSigningKey::sign_internal` and `ExpandedSigningKey::sign_mu_deterministic` panic (`expect`) if rejection sampling exhausts the `u16` nonce space. Although the probability is negligible for honest signing, callers that require strictly non-panicking APIs should use the fallible variants (`sign_deterministic`, `sign_randomized`, `sign_mu_randomized`).
+
+### Stack Usage & Bare-Metal Targets
+
+Keys, expanded matrices, and signing/verification scratch buffers live entirely on the stack (zero heap allocations). Approximate inline struct payloads (excluding alignment padding; each `Poly` is 1 KB):
+- **ML-DSA-44:** `ExpandedSigningKey` ~28 KB, `VerifyingKey` ~21.4 KB
+- **ML-DSA-65:** `ExpandedSigningKey` ~47 KB, `VerifyingKey` ~38.0 KB
+- **ML-DSA-87:** `ExpandedSigningKey` ~79 KB, `VerifyingKey` ~66.7 KB
+
+`tests/stack.rs` verifies that keygen, signing, cold verify, and warm verify each fit inside a **512 KB** thread stack in both `opt-level = 0` debug and `--release` builds. **Warning:** on bare-metal or embedded targets without stack guard pages, a stack overflow corrupts memory silently — size task stacks conservatively and avoid keeping multiple key structs live on the same frame.
+
+### Expanded Signing Key Validation
+
+FIPS 204 deprecates expanded private keys in favor of 32-byte seeds. At revision `1d5e2b4`, `ExpandedSigningKey::from_expanded` decoded `s1` and `s2` without checking the `[-η, η]` coefficient range (unlike upstream `ml-dsa` v0.1.3, which panics). In the upcoming hardening merge:
+- `ExpandedSigningKey::try_from_expanded` validates every `s1` and `s2` coefficient without early exit and returns `Err` on out-of-range inputs.
+- Deprecated `ExpandedSigningKey::from_expanded` calls `try_from_expanded` and panics on invalid input, matching `ml-dsa` v0.1.3.
+
+### Audit Status
+
+Commit `1d5e2b4` underwent an internal source review and dynamic testing pass (`Claude Mythos 5.2`, documented in `SECURITY_AUDIT.md`):
+- No exploitable cryptographic vulnerability was found.
+- Key generation, signing, and verification matched FIPS 204 on 5,000 NIST ACVP and Wycheproof checks across all five backend configurations (AVX-512, forced AVX2, x86_64 scalar, aarch64 NEON under QEMU, aarch64 scalar under QEMU), with only the six malformed `from_expanded` keys noted above.
+- 480,000 mutated signature/key/message/context checks and 144,000 mutated PKCS#8/SPKI DER checks showed zero unauthorized accepts and zero panics, agreeing 100% with `ml-dsa` v0.1.3 and `libcrux-ml-dsa` v0.0.13.
+- Guard-page bounds testing on AVX2 and AVX-512 kernels passed with zero faults and bit-for-bit equality against scalar.
+
+**Disclaimer:** This review was performed by a single AI reviewer with two independent second readings of the SIMD and Keccak code. It is **not a formal proof and not a substitute for an independent external human cryptographic audit**.
+
+### Attribution
+
+The public API surface, parameter traits, and `src/pkcs8.rs` are adapted from the RustCrypto [`ml-dsa`](https://github.com/RustCrypto/signatures/tree/master/ml-dsa) crate (dual-licensed `Apache-2.0 OR MIT`, Copyright 2024 Trail of Bits; Copyright 2024–2026 RustCrypto Developers).
+
 ## Verification Scope
 
 - **Unit & Exhaustive Tests (`src/lib.rs`)**:
   - Exhaustive `0..Q` verification of `power2round` and `decompose` (`gamma2 = (q-1)/32` and `(q-1)/88`).
   - 256-basis NTT / InvNTT identity and adversarial boundary tests.
   - Packing round-trips and Keccak-f[1600] / SHAKE128 / SHAKE256 parity against the `shake` crate.
-  - Bit-for-bit differential parity: `avx512 == scalar` and `avx2 == scalar`.
+  - Bit-for-bit differential parity: `avx512 == scalar`, `avx2 == scalar`, and `neon == scalar`.
 - **Integration Tests (`tests/`)**:
   - `parity.rs`: 64 vectors × 3 parameter sets matching `ml-dsa 0.1.3` and `libcrux-ml-dsa 0.0.13` byte-for-byte.
+  - `vectors_and_mutations.rs`: deterministic cross-engine vectors (external, internal, external-`mu`), structured signature/key/message/context mutations (`z` boundary checks and 12 hint corruption classes), and mutated PKCS#8/SPKI DER tests matching `ml-dsa 0.1.3`.
   - `kat.rs`, `key_cache.rs`, `pkcs8.rs`, `proptests.rs`.
   - `stack.rs`: passes inside a 512 KB thread stack at both `opt-level = 0` and `--release`.
-- **Assembly Audit**: Release `fast_ml_dsa` assembly (`435,109` bytes) verified to contain **0 `div`/`idiv` instructions**, `3,706` `zmm`, `1,972` `ymm`, `70` `vpternlogq`, and `3` `vpcompressd`.
+- **Assembly Audit**: Release builds verified to contain **0 `div`/`idiv` instructions** (both with and without `simd`), **0** AVX2 `vpgather` instructions, and **0** ZMM spills or `memcpy` calls in `ntt_avx512`, `inv_ntt_{tomont,std}_avx512`, and `pack_{z18,z20,w1_6}_avx512`.
 - **Zero-Allocation Audit**: `cargo run --release --example alloc_check` verified `allocs=0 reallocs=0` on all 11 operations across ML-DSA-44, 65, and 87.
-- **Not Executed on This Host**: The `aarch64` NEON backend (`src/keccak/neon.rs` and partial polynomial kernels in `src/simd/neon.rs`) was authored but **not compiled or executed** on the `x86_64` verification machine.
+- **`aarch64` NEON Status**: Complete (NTT/InvNTT, polynomial kernels, 2-way Keccak-f[1600], differential test) and verified under **`qemu-aarch64` emulation** (`--lib`, `--test parity`, `alloc_check`, and audit vector/mutation suites). **Not yet executed on physical ARM hardware.**
+- **External Vectors / Kani**: Official NIST ACVP and Wycheproof JSON corpora are not vendored in the repository (see comments in `tests/vectors_and_mutations.rs` for running them externally). Kani harnesses are included in `src/lib.rs` and wired into Linux CI; they are not runnable on Windows.
 
 ## Commands
 
 ```powershell
 cargo test --release --all-features
 cargo test --no-default-features
+cargo test --release --all-features --test vectors_and_mutations
 cargo run --release --example alloc_check
 cargo bench --bench compare
 ```
 
-For full baseline profiling methodology and bottleneck attribution, see [`baseline-prof/BASELINE_PROFILE.md`](baseline-prof/BASELINE_PROFILE.md).
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([`LICENSE-APACHE`](LICENSE-APACHE))
+- MIT License ([`LICENSE-MIT`](LICENSE-MIT))
+
+at your option.
