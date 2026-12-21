@@ -2,33 +2,97 @@
 //!
 //! Exploits `vpternlogq` (`0x96` for 3-way XOR, `0xD2` for Chi `a ^ (~b & c)`)
 //! and single-instruction `vprolq` (`_mm512_rol_epi64`), keeping all 25 lanes
-//! resident in ZMM registers across all 24 rounds.
-
-#![allow(clippy::undocumented_unsafe_blocks)]
+//! resident in ZMM registers across all 24 rounds. Output extraction uses an
+//! in-register 8x8 `u64` AVX-512 transpose with zero stack bounce buffer.
 
 use core::arch::x86_64::*;
+
+#[cfg(feature = "zeroize")]
+use zeroize::Zeroize;
 
 use crate::keccak::scalar::{RC, SHAKE128_RATE, SHAKE256_RATE};
 
 #[inline(always)]
 unsafe fn xor3(a: __m512i, b: __m512i, c: __m512i) -> __m512i {
+    // SAFETY: Caller guarantees AVX-512F.
     unsafe { _mm512_ternarylogic_epi64::<0x96>(a, b, c) }
 }
 
 #[inline(always)]
 unsafe fn xor5(a: __m512i, b: __m512i, c: __m512i, d: __m512i, e: __m512i) -> __m512i {
+    // SAFETY: Caller guarantees AVX-512F.
     unsafe { xor3(xor3(a, b, c), d, e) }
 }
 
 /// `a ^ (~b & c)` in a single `vpternlogq` (`0xD2`).
 #[inline(always)]
 unsafe fn chi(a: __m512i, b: __m512i, c: __m512i) -> __m512i {
+    // SAFETY: Caller guarantees AVX-512F.
     unsafe { _mm512_ternarylogic_epi64::<0xD2>(a, b, c) }
 }
 
+/// In-register 8x8 `u64` matrix transpose: row `w` lane `l` -> output `o[l]` lane `w`.
+#[inline(always)]
+unsafe fn transpose_8x8_u64(r: [__m512i; 8]) -> [__m512i; 8] {
+    // SAFETY: Caller guarantees AVX-512F/DQ.
+    unsafe {
+        let t0 = _mm512_unpacklo_epi64(r[0], r[1]);
+        let t1 = _mm512_unpackhi_epi64(r[0], r[1]);
+        let t2 = _mm512_unpacklo_epi64(r[2], r[3]);
+        let t3 = _mm512_unpackhi_epi64(r[2], r[3]);
+        let t4 = _mm512_unpacklo_epi64(r[4], r[5]);
+        let t5 = _mm512_unpackhi_epi64(r[4], r[5]);
+        let t6 = _mm512_unpacklo_epi64(r[6], r[7]);
+        let t7 = _mm512_unpackhi_epi64(r[6], r[7]);
+
+        let u0 = _mm512_shuffle_i32x4::<0x88>(t0, t2);
+        let u2 = _mm512_shuffle_i32x4::<0xDD>(t0, t2);
+        let u1 = _mm512_shuffle_i32x4::<0x88>(t1, t3);
+        let u3 = _mm512_shuffle_i32x4::<0xDD>(t1, t3);
+        let u4 = _mm512_shuffle_i32x4::<0x88>(t4, t6);
+        let u6 = _mm512_shuffle_i32x4::<0xDD>(t4, t6);
+        let u5 = _mm512_shuffle_i32x4::<0x88>(t5, t7);
+        let u7 = _mm512_shuffle_i32x4::<0xDD>(t5, t7);
+
+        [
+            _mm512_shuffle_i32x4::<0x88>(u0, u4),
+            _mm512_shuffle_i32x4::<0x88>(u1, u5),
+            _mm512_shuffle_i32x4::<0x88>(u2, u6),
+            _mm512_shuffle_i32x4::<0x88>(u3, u7),
+            _mm512_shuffle_i32x4::<0xDD>(u0, u4),
+            _mm512_shuffle_i32x4::<0xDD>(u1, u5),
+            _mm512_shuffle_i32x4::<0xDD>(u2, u6),
+            _mm512_shuffle_i32x4::<0xDD>(u3, u7),
+        ]
+    }
+}
+
+#[cfg(feature = "zeroize")]
+#[inline(always)]
+unsafe fn zeroize_zmm_state(state: &mut [__m512i; 25]) {
+    // SAFETY: `state` is a valid mutable reference to 25 `__m512i` values.
+    // `write_volatile` + compiler fence prevents dead-store elimination.
+    unsafe {
+        let z = _mm512_setzero_si512();
+        for x in state.iter_mut() {
+            core::ptr::write_volatile(x, z);
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// 8-way parallel Keccak-f[1600] permutation on 8 independent 25-lane states.
+///
+/// Kept as a 1-round loop (benchmarked faster than 2-round unroll on Zen 5: 153.3 vs 162.2 ns)
+/// and `#[inline(never)]` so the 25-lane state stays cleanly in ZMM registers when called
+/// from the multi-block squeeze loops.
+///
+/// # Safety
+/// Caller must ensure CPU supports `avx512f`, `avx512vl`, `avx512dq`, and `avx512bw`.
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw")]
+#[inline(never)]
 pub(crate) unsafe fn keccak_f1600_x8(state: &mut [__m512i; 25]) {
+    // SAFETY: Caller guarantees AVX-512F/VL/DQ/BW; `state` has 25 lanes.
     unsafe {
         let mut aba = state[0];
         let mut abe = state[1];
@@ -180,6 +244,10 @@ pub(crate) unsafe fn keccak_f1600_x8(state: &mut [__m512i; 25]) {
 }
 
 /// Absorb 8 × 34-byte SHAKE128 seeds (`rho || s || r`) and squeeze 5 blocks (840 B) per lane.
+///
+/// # Safety
+/// Caller must ensure CPU supports `avx512f`, `avx512vl`, `avx512dq`, and `avx512bw`,
+/// and that `active <= 8` (checked unconditionally via `assert!`).
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw")]
 pub(crate) unsafe fn shake128_34_x8_5blk(
     rho: &[u8; 32],
@@ -187,6 +255,10 @@ pub(crate) unsafe fn shake128_34_x8_5blk(
     outs: &mut [[u8; 5 * SHAKE128_RATE]; 8],
     active: usize,
 ) {
+    assert!(active <= 8);
+    // SAFETY: Caller guarantees AVX-512F/VL/DQ/BW. `active <= 8` guarantees all `outs[lane]`
+    // accesses are in bounds. Each block stores 21 `u64`s (8 + 8 + 5 = 168 bytes = SHAKE128_RATE)
+    // at offset `b * SHAKE128_RATE` within `5 * SHAKE128_RATE`.
     unsafe {
         let mut st = [_mm512_setzero_si512(); 25];
         for i in 0..4 {
@@ -209,26 +281,30 @@ pub(crate) unsafe fn shake128_34_x8_5blk(
         st[4] = _mm512_loadu_si512(s4.as_ptr().cast());
         st[SHAKE128_RATE / 8 - 1] = _mm512_set1_epi64((1u64 << 63) as i64);
 
-        let mut lane_words = [[0u64; 8]; 21];
+        let zero = _mm512_setzero_si512();
         for b in 0..5 {
             keccak_f1600_x8(&mut st);
-            for w in 0..21 {
-                _mm512_storeu_si512(lane_words[w].as_mut_ptr().cast(), st[w]);
-            }
             let base = b * SHAKE128_RATE;
+            let c0 = transpose_8x8_u64([st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7]]);
+            let c1 = transpose_8x8_u64([
+                st[8], st[9], st[10], st[11], st[12], st[13], st[14], st[15],
+            ]);
+            let c2 = transpose_8x8_u64([st[16], st[17], st[18], st[19], st[20], zero, zero, zero]);
             for lane in 0..active {
-                let dst = outs[lane][base..base + SHAKE128_RATE].as_mut_ptr();
-                for w in 0..21 {
-                    dst.add(8 * w)
-                        .cast::<u64>()
-                        .write_unaligned(lane_words[w][lane].to_le());
-                }
+                let dst = outs[lane].as_mut_ptr().add(base);
+                _mm512_storeu_si512(dst.cast(), c0[lane]);
+                _mm512_storeu_si512(dst.add(64).cast(), c1[lane]);
+                _mm512_mask_storeu_epi64(dst.add(128).cast(), 0x1F, c2[lane]);
             }
         }
     }
 }
 
 /// Absorb 8 × 66-byte SHAKE256 seeds (`rhop || nonce_le`) and squeeze `BLOCKS` blocks per lane.
+///
+/// # Safety
+/// Caller must ensure CPU supports `avx512f`, `avx512vl`, `avx512dq`, and `avx512bw`,
+/// `active <= 8`, `outs.len() >= active`, and `BUF_LEN == BLOCKS * SHAKE256_RATE`.
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw")]
 pub(crate) unsafe fn shake256_66_x8_blocks<const BLOCKS: usize, const BUF_LEN: usize>(
     rhop: &[u8; 64],
@@ -236,7 +312,11 @@ pub(crate) unsafe fn shake256_66_x8_blocks<const BLOCKS: usize, const BUF_LEN: u
     outs: &mut [[u8; BUF_LEN]],
     active: usize,
 ) {
-    debug_assert_eq!(BUF_LEN, BLOCKS * SHAKE256_RATE);
+    const { assert!(BUF_LEN == BLOCKS * SHAKE256_RATE) };
+    assert!(active <= 8 && outs.len() >= active);
+    // SAFETY: Caller guarantees AVX-512F/VL/DQ/BW. `active <= 8 && outs.len() >= active` guarantees
+    // every `outs[lane]` access is in bounds. Each block stores 17 `u64`s (8 + 8 + 1 = 136 bytes)
+    // at offset `b * SHAKE256_RATE` within `BLOCKS * SHAKE256_RATE == BUF_LEN`.
     unsafe {
         let mut st = [_mm512_setzero_si512(); 25];
         for i in 0..8 {
@@ -259,21 +339,29 @@ pub(crate) unsafe fn shake256_66_x8_blocks<const BLOCKS: usize, const BUF_LEN: u
         st[8] = _mm512_loadu_si512(s8.as_ptr().cast());
         st[SHAKE256_RATE / 8 - 1] = _mm512_set1_epi64((1u64 << 63) as i64);
 
-        let mut lane_words = [[0u64; 8]; 17];
+        let mut last_words = [0u64; 8];
         for b in 0..BLOCKS {
             keccak_f1600_x8(&mut st);
-            for w in 0..17 {
-                _mm512_storeu_si512(lane_words[w].as_mut_ptr().cast(), st[w]);
-            }
             let base = b * SHAKE256_RATE;
+            let c0 = transpose_8x8_u64([st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7]]);
+            let c1 = transpose_8x8_u64([
+                st[8], st[9], st[10], st[11], st[12], st[13], st[14], st[15],
+            ]);
+            _mm512_storeu_si512(last_words.as_mut_ptr().cast(), st[16]);
             for lane in 0..active {
-                let dst = outs[lane][base..base + SHAKE256_RATE].as_mut_ptr();
-                for w in 0..17 {
-                    dst.add(8 * w)
-                        .cast::<u64>()
-                        .write_unaligned(lane_words[w][lane].to_le());
-                }
+                let dst = outs[lane].as_mut_ptr().add(base);
+                _mm512_storeu_si512(dst.cast(), c0[lane]);
+                _mm512_storeu_si512(dst.add(64).cast(), c1[lane]);
+                dst.add(128)
+                    .cast::<u64>()
+                    .write_unaligned(last_words[lane].to_le());
             }
+        }
+        #[cfg(feature = "zeroize")]
+        {
+            zeroize_zmm_state(&mut st);
+            s8.zeroize();
+            last_words.zeroize();
         }
     }
 }

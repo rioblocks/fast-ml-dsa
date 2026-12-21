@@ -714,6 +714,100 @@ mod unit_tests {
         unsafe { simd::avx512::pack_w1_4_avx512(&a1_h, &mut w_a) };
         assert_eq!(w_a, w_s, "pack_w1_4_avx512 mismatch");
 
+        let mut w6_in = Poly::ZERO;
+        for i in 0..256 {
+            w6_in.0[i] = (i % 44) as i32;
+        }
+        let mut w6_s = [0u8; 192];
+        let mut w6_a = [0u8; 192];
+        packing::pack_w1_6_scalar(&w6_in, &mut w6_s);
+        unsafe { simd::avx512::pack_w1_6_avx512(&w6_in, &mut w6_a) };
+        assert_eq!(w6_a, w6_s, "pack_w1_6_avx512 mismatch");
+
+        let mut w6_edge = Poly::ZERO;
+        for i in 0..256 {
+            w6_edge.0[i] = ((i * 13) % 64) as i32;
+        }
+        packing::pack_w1_6_scalar(&w6_edge, &mut w6_s);
+        unsafe { simd::avx512::pack_w1_6_avx512(&w6_edge, &mut w6_a) };
+        assert_eq!(w6_a, w6_s, "pack_w1_6_avx512 full-6bit mismatch");
+
+        // poly_add / poly_sub / reduce32 / caddq / make_hint_88
+        let mut add_s = Poly::ZERO;
+        let mut add_a = Poly::ZERO;
+        simd::scalar::poly_add(&p, &b, &mut add_s);
+        unsafe { simd::avx512::poly_add_avx512(&p, &b, &mut add_a) };
+        assert_eq!(add_a, add_s, "poly_add_avx512 mismatch");
+
+        simd::scalar::poly_sub(&p, &b, &mut add_s);
+        unsafe { simd::avx512::poly_sub_avx512(&p, &b, &mut add_a) };
+        assert_eq!(add_a, add_s, "poly_sub_avx512 mismatch");
+
+        let mut red_s = p;
+        let mut red_a = p;
+        simd::scalar::reduce32_poly(&mut red_s);
+        unsafe { simd::avx512::reduce32_poly_avx512(&mut red_a) };
+        assert_eq!(red_a, red_s, "reduce32_poly_avx512 mismatch");
+
+        let mut neg_s = Poly::ZERO;
+        for i in 0..256 {
+            neg_s.0[i] = if i % 2 == 0 { -(Q - 1) + (i as i32) } else { (i as i32) * 1000 };
+        }
+        let mut neg_a = neg_s;
+        simd::scalar::caddq_poly(&mut neg_s);
+        unsafe { simd::avx512::caddq_poly_avx512(&mut neg_a) };
+        assert_eq!(neg_a, neg_s, "caddq_poly_avx512 mismatch");
+
+        let mut a0_88 = Poly::ZERO;
+        let mut a1_88 = Poly::ZERO;
+        for i in 0..256 {
+            a0_88.0[i] = match i % 5 {
+                0 => GAMMA2_88 + 1,
+                1 => -GAMMA2_88,
+                2 => -GAMMA2_88 - 1,
+                3 => GAMMA2_88,
+                _ => 0,
+            };
+            a1_88.0[i] = (i % 44) as i32;
+        }
+        let mut h88_s = [0u8; 80];
+        let mut h88_a = [0u8; 80];
+        let c88s = simd::scalar::make_hint_88(&a0_88, &a1_88, &mut h88_s, 0);
+        let c88a = unsafe { simd::avx512::make_hint_88_avx512(&a0_88, &a1_88, &mut h88_a, 0) };
+        assert_eq!(c88a, c88s, "make_hint_88_avx512 count mismatch");
+        assert_eq!(h88_a, h88_s, "make_hint_88_avx512 mismatch");
+
+        // pack_z18 / pack_z20 (including boundary values)
+        let mut z18_p = Poly::ZERO;
+        let mut z20_p = Poly::ZERO;
+        for i in 0..256 {
+            z18_p.0[i] = match i {
+                0 => (1 << 17) - 1,
+                1 => -(1 << 17) + 1,
+                2 => 0,
+                3 => 1 << 17,
+                _ => ((i * 1999) % ((1 << 18) - 1)) as i32 - ((1 << 17) - 1),
+            };
+            z20_p.0[i] = match i {
+                0 => (1 << 19) - 1,
+                1 => -(1 << 19) + 1,
+                2 => 0,
+                3 => 1 << 19,
+                _ => ((i * 7919) % ((1 << 20) - 1)) as i32 - ((1 << 19) - 1),
+            };
+        }
+        let mut z18_ps = [0u8; 576];
+        let mut z18_pa = [0u8; 576];
+        packing::pack_z18_scalar(&z18_p, &mut z18_ps);
+        unsafe { simd::avx512::pack_z18_avx512(&z18_p, &mut z18_pa) };
+        assert_eq!(z18_pa, z18_ps, "pack_z18_avx512 mismatch");
+
+        let mut z20_ps = [0u8; 640];
+        let mut z20_pa = [0u8; 640];
+        packing::pack_z20_scalar(&z20_p, &mut z20_ps);
+        unsafe { simd::avx512::pack_z20_avx512(&z20_p, &mut z20_pa) };
+        assert_eq!(z20_pa, z20_ps, "pack_z20_avx512 mismatch");
+
         let mut z18 = [0u8; 576];
         let mut z20 = [0u8; 640];
         let mut t1b = [0u8; 320];
@@ -752,28 +846,41 @@ mod unit_tests {
         // Keccak x8 vs x1
         let rho = [0x42u8; 32];
         let sr = [(0, 0), (1, 2), (3, 4), (6, 7), (2, 5), (4, 1), (0, 6), (5, 3)];
+        for active in [1usize, 3, 5, 7, 8] {
+            let mut outs_a = [[0u8; 5 * keccak::SHAKE128_RATE]; 8];
+            unsafe { keccak::avx512::shake128_34_x8_5blk(&rho, &sr, &mut outs_a, active) };
+            for l in 0..active {
+                let mut outs_s = [0u8; 5 * keccak::SHAKE128_RATE];
+                let _ = keccak::scalar::shake128_34_squeeze_blocks::<5>(&rho, sr[l].0, sr[l].1, &mut outs_s);
+                assert_eq!(outs_a[l], outs_s, "shake128_x8 active={active} lane {l} mismatch");
+            }
+            for l in active..8 {
+                assert!(outs_a[l].iter().all(|&x| x == 0), "shake128_x8 wrote inactive lane {l}");
+            }
+        }
         let mut outs_a = [[0u8; 5 * keccak::SHAKE128_RATE]; 8];
         unsafe { keccak::avx512::shake128_34_x8_5blk(&rho, &sr, &mut outs_a, 8) };
-        for l in 0..8 {
-            let mut outs_s = [0u8; 5 * keccak::SHAKE128_RATE];
-            let _ = keccak::scalar::shake128_34_squeeze_blocks::<5>(&rho, sr[l].0, sr[l].1, &mut outs_s);
-            assert_eq!(outs_a[l], outs_s, "shake128_x8 lane {l} mismatch");
-        }
         let rhop = [0x99u8; 64];
         let nonces = [0u16, 1, 2, 3, 255, 512, 1024, 65530];
         let mut outs256_a = [[0u8; 5 * keccak::SHAKE256_RATE]; 8];
-        unsafe {
-            keccak::avx512::shake256_66_x8_blocks::<5, { 5 * keccak::SHAKE256_RATE }>(
-                &rhop,
-                &nonces,
-                &mut outs256_a,
-                8,
-            );
-        }
-        for l in 0..8 {
-            let mut outs_s = [0u8; 5 * keccak::SHAKE256_RATE];
-            let _ = keccak::scalar::shake256_66_squeeze_blocks::<5>(&rhop, nonces[l], &mut outs_s);
-            assert_eq!(outs256_a[l], outs_s, "shake256_x8 lane {l} mismatch");
+        for active in [1usize, 3, 5, 7, 8] {
+            outs256_a = [[0u8; 5 * keccak::SHAKE256_RATE]; 8];
+            unsafe {
+                keccak::avx512::shake256_66_x8_blocks::<5, { 5 * keccak::SHAKE256_RATE }>(
+                    &rhop,
+                    &nonces,
+                    &mut outs256_a,
+                    active,
+                );
+            }
+            for l in 0..active {
+                let mut outs_s = [0u8; 5 * keccak::SHAKE256_RATE];
+                let _ = keccak::scalar::shake256_66_squeeze_blocks::<5>(&rhop, nonces[l], &mut outs_s);
+                assert_eq!(outs256_a[l], outs_s, "shake256_x8 active={active} lane {l} mismatch");
+            }
+            for l in active..8 {
+                assert!(outs256_a[l].iter().all(|&x| x == 0), "shake256_x8 wrote inactive lane {l}");
+            }
         }
 
         // vpcompressd rejection samplers vs scalar
