@@ -28,6 +28,7 @@ pub(crate) fn ntt(p: &mut Poly) {
             return unsafe { avx512::ntt_avx512(p) };
         }
         if cpuid_avx2::get() {
+            // SAFETY: cpuid_avx2 verified AVX2 support.
             return unsafe { avx2::ntt_avx2(p) };
         }
     }
@@ -43,6 +44,7 @@ pub(crate) fn inv_ntt_tomont(p: &mut Poly) {
             return unsafe { avx512::inv_ntt_tomont_avx512(p) };
         }
         if cpuid_avx2::get() {
+            // SAFETY: cpuid_avx2 verified AVX2 support.
             return unsafe { avx2::inv_ntt_tomont_avx2(p) };
         }
     }
@@ -58,6 +60,7 @@ pub(crate) fn inv_ntt_std(p: &mut Poly) {
             return unsafe { avx512::inv_ntt_std_avx512(p) };
         }
         if cpuid_avx2::get() {
+            // SAFETY: cpuid_avx2 verified AVX2 support.
             return unsafe { avx2::inv_ntt_std_avx2(p) };
         }
     }
@@ -73,6 +76,7 @@ pub(crate) fn pointwise_mul(a: &Poly, b: &Poly, out: &mut Poly) {
             return unsafe { avx512::pointwise_mul_avx512(a, b, out) };
         }
         if cpuid_avx2::get() {
+            // SAFETY: cpuid_avx2 verified AVX2 support.
             return unsafe { avx2::pointwise_mul_avx2(a, b, out) };
         }
     }
@@ -88,6 +92,7 @@ pub(crate) fn pointwise_mul_acc(row: &[Poly], vec: &[Poly], out: &mut Poly) {
             return unsafe { avx512::pointwise_mul_acc_avx512(row, vec, out) };
         }
         if cpuid_avx2::get() {
+            // SAFETY: cpuid_avx2 verified AVX2 support.
             return unsafe { avx2::pointwise_mul_acc_avx2(row, vec, out) };
         }
     }
@@ -114,6 +119,7 @@ pub(crate) fn pointwise_mul_acc_sub(
             return unsafe { avx512::pointwise_mul_acc_sub_avx512(row, vec, c, t1_2d, out) };
         }
         if cpuid_avx2::get() {
+            // SAFETY: cpuid_avx2 verified AVX2 support.
             return unsafe { avx2::pointwise_mul_acc_sub_avx2(row, vec, c, t1_2d, out) };
         }
     }
@@ -129,6 +135,7 @@ pub(crate) fn poly_add(a: &Poly, b: &Poly, out: &mut Poly) {
             return unsafe { avx512::poly_add_avx512(a, b, out) };
         }
         if cpuid_avx2::get() {
+            // SAFETY: cpuid_avx2 verified AVX2 support.
             return unsafe { avx2::poly_add_avx2(a, b, out) };
         }
     }
@@ -149,6 +156,7 @@ pub(crate) fn poly_sub(a: &Poly, b: &Poly, out: &mut Poly) {
             return unsafe { avx512::poly_sub_avx512(a, b, out) };
         }
         if cpuid_avx2::get() {
+            // SAFETY: cpuid_avx2 verified AVX2 support.
             return unsafe { avx2::poly_sub_avx2(a, b, out) };
         }
     }
@@ -169,6 +177,7 @@ pub(crate) fn reduce32_poly(p: &mut Poly) {
             return unsafe { avx512::reduce32_poly_avx512(p) };
         }
         if cpuid_avx2::get() {
+            // SAFETY: cpuid_avx2 verified AVX2 support.
             return unsafe { avx2::reduce32_poly_avx2(p) };
         }
     }
@@ -189,6 +198,7 @@ pub(crate) fn caddq_poly(p: &mut Poly) {
             return unsafe { avx512::caddq_poly_avx512(p) };
         }
         if cpuid_avx2::get() {
+            // SAFETY: cpuid_avx2 verified AVX2 support.
             return unsafe { avx2::caddq_poly_avx2(p) };
         }
     }
@@ -209,6 +219,7 @@ pub(crate) fn power2round(a: &Poly, a1: &mut Poly, a0: &mut Poly) {
             return unsafe { avx512::power2round_avx512(a, a1, a0) };
         }
         if cpuid_avx2::get() {
+            // SAFETY: cpuid_avx2 verified AVX2 support.
             return unsafe { avx2::power2round_avx2(a, a1, a0) };
         }
     }
@@ -224,6 +235,7 @@ pub(crate) fn decompose_32(a: &Poly, a1: &mut Poly, a0: &mut Poly) {
             return unsafe { avx512::decompose_32_avx512(a, a1, a0) };
         }
         if cpuid_avx2::get() {
+            // SAFETY: cpuid_avx2 verified AVX2 support.
             return unsafe { avx2::decompose_32_avx2(a, a1, a0) };
         }
     }
@@ -244,6 +256,7 @@ pub(crate) fn decompose_88(a: &Poly, a1: &mut Poly, a0: &mut Poly) {
             return unsafe { avx512::decompose_88_avx512(a, a1, a0) };
         }
         if cpuid_avx2::get() {
+            // SAFETY: cpuid_avx2 verified AVX2 support.
             return unsafe { avx2::decompose_88_avx2(a, a1, a0) };
         }
     }
@@ -264,6 +277,7 @@ pub(crate) fn make_hint_32(a0: &Poly, a1: &Poly, out_indices: &mut [u8], written
             return unsafe { avx512::make_hint_32_avx512(a0, a1, out_indices, written) };
         }
         if cpuid_avx2::get() {
+            // SAFETY: cpuid_avx2 verified AVX2 support.
             return unsafe { avx2::make_hint_32_avx2(a0, a1, out_indices, written) };
         }
     }
@@ -279,6 +293,7 @@ pub(crate) fn make_hint_88(a0: &Poly, a1: &Poly, out_indices: &mut [u8], written
             return unsafe { avx512::make_hint_88_avx512(a0, a1, out_indices, written) };
         }
         if cpuid_avx2::get() {
+            // SAFETY: cpuid_avx2 verified AVX2 support.
             return unsafe { avx2::make_hint_88_avx2(a0, a1, out_indices, written) };
         }
     }
@@ -294,6 +309,7 @@ pub(crate) fn use_hint_32(a: &Poly, hint_indices: &[u8], out: &mut Poly) {
             return unsafe { avx512::use_hint_32_avx512(a, hint_indices, out) };
         }
         if cpuid_avx2::get() {
+            // SAFETY: cpuid_avx2 verified AVX2 support.
             return unsafe { avx2::use_hint_32_avx2(a, hint_indices, out) };
         }
     }
@@ -309,6 +325,7 @@ pub(crate) fn use_hint_88(a: &Poly, hint_indices: &[u8], out: &mut Poly) {
             return unsafe { avx512::use_hint_88_avx512(a, hint_indices, out) };
         }
         if cpuid_avx2::get() {
+            // SAFETY: cpuid_avx2 verified AVX2 support.
             return unsafe { avx2::use_hint_88_avx2(a, hint_indices, out) };
         }
     }
@@ -324,6 +341,7 @@ pub(crate) fn chknorm(p: &Poly, bound: i32) -> bool {
             return unsafe { avx512::chknorm_avx512(p, bound) };
         }
         if cpuid_avx2::get() {
+            // SAFETY: cpuid_avx2 verified AVX2 support.
             return unsafe { avx2::chknorm_avx2(p, bound) };
         }
     }
@@ -344,6 +362,7 @@ pub(crate) fn rej_uniform(out: &mut [i32; 256], filled: usize, buf: &[u8]) -> us
             return unsafe { avx512::rej_uniform_avx512(out, filled, buf) };
         }
         if cpuid_avx2::get() {
+            // SAFETY: cpuid_avx2 verified AVX2 support.
             return unsafe { avx2::rej_uniform_avx2(out, filled, buf) };
         }
     }
@@ -353,9 +372,15 @@ pub(crate) fn rej_uniform(out: &mut [i32; 256], filled: usize, buf: &[u8]) -> us
 #[inline]
 pub(crate) fn rej_eta2(out: &mut [i32; 256], filled: usize, buf: &[u8]) -> usize {
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-    if cpuid_avx512::get() {
-        // SAFETY: cpuid_avx512 verified AVX-512F/VL/DQ/BW support.
-        return unsafe { avx512::rej_eta2_avx512(out, filled, buf) };
+    {
+        if cpuid_avx512::get() {
+            // SAFETY: cpuid_avx512 verified AVX-512F/VL/DQ/BW support.
+            return unsafe { avx512::rej_eta2_avx512(out, filled, buf) };
+        }
+        if cpuid_avx2::get() {
+            // SAFETY: cpuid_avx2 verified AVX2 support.
+            return unsafe { avx2::rej_eta2_avx2(out, filled, buf) };
+        }
     }
     scalar::rej_eta2(out, filled, buf)
 }
@@ -363,9 +388,15 @@ pub(crate) fn rej_eta2(out: &mut [i32; 256], filled: usize, buf: &[u8]) -> usize
 #[inline]
 pub(crate) fn rej_eta4(out: &mut [i32; 256], filled: usize, buf: &[u8]) -> usize {
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-    if cpuid_avx512::get() {
-        // SAFETY: cpuid_avx512 verified AVX-512F/VL/DQ/BW support.
-        return unsafe { avx512::rej_eta4_avx512(out, filled, buf) };
+    {
+        if cpuid_avx512::get() {
+            // SAFETY: cpuid_avx512 verified AVX-512F/VL/DQ/BW support.
+            return unsafe { avx512::rej_eta4_avx512(out, filled, buf) };
+        }
+        if cpuid_avx2::get() {
+            // SAFETY: cpuid_avx2 verified AVX2 support.
+            return unsafe { avx2::rej_eta4_avx2(out, filled, buf) };
+        }
     }
     scalar::rej_eta4(out, filled, buf)
 }
@@ -373,9 +404,15 @@ pub(crate) fn rej_eta4(out: &mut [i32; 256], filled: usize, buf: &[u8]) -> usize
 #[inline]
 pub(crate) fn pack_z18(p: &Poly, out: &mut [u8]) {
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-    if cpuid_avx512::get() {
-        // SAFETY: cpuid_avx512 verified AVX-512F/VL/DQ/BW support; `pack_z18_avx512` checks `out.len()`.
-        return unsafe { avx512::pack_z18_avx512(p, out) };
+    {
+        if cpuid_avx512::get() {
+            // SAFETY: cpuid_avx512 verified AVX-512F/VL/DQ/BW support; `pack_z18_avx512` checks `out.len()`.
+            return unsafe { avx512::pack_z18_avx512(p, out) };
+        }
+        if cpuid_avx2::get() {
+            // SAFETY: cpuid_avx2 verified AVX2 support; `pack_z18_avx2` checks `out.len()`.
+            return unsafe { avx2::pack_z18_avx2(p, out) };
+        }
     }
     crate::packing::pack_z18_scalar(p, out);
 }
@@ -389,6 +426,7 @@ pub(crate) fn unpack_z18(bytes: &[u8], out: &mut Poly) {
             return unsafe { avx512::unpack_z18_avx512(bytes, out) };
         }
         if cpuid_avx2::get() {
+            // SAFETY: cpuid_avx2 verified AVX2 support.
             return unsafe { avx2::unpack_z18_avx2(bytes, out) };
         }
     }
@@ -398,9 +436,15 @@ pub(crate) fn unpack_z18(bytes: &[u8], out: &mut Poly) {
 #[inline]
 pub(crate) fn pack_z20(p: &Poly, out: &mut [u8]) {
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-    if cpuid_avx512::get() {
-        // SAFETY: cpuid_avx512 verified AVX-512F/VL/DQ/BW support; `pack_z20_avx512` checks `out.len()`.
-        return unsafe { avx512::pack_z20_avx512(p, out) };
+    {
+        if cpuid_avx512::get() {
+            // SAFETY: cpuid_avx512 verified AVX-512F/VL/DQ/BW support; `pack_z20_avx512` checks `out.len()`.
+            return unsafe { avx512::pack_z20_avx512(p, out) };
+        }
+        if cpuid_avx2::get() {
+            // SAFETY: cpuid_avx2 verified AVX2 support; `pack_z20_avx2` checks `out.len()`.
+            return unsafe { avx2::pack_z20_avx2(p, out) };
+        }
     }
     crate::packing::pack_z20_scalar(p, out);
 }
@@ -414,6 +458,7 @@ pub(crate) fn unpack_z20(bytes: &[u8], out: &mut Poly) {
             return unsafe { avx512::unpack_z20_avx512(bytes, out) };
         }
         if cpuid_avx2::get() {
+            // SAFETY: cpuid_avx2 verified AVX2 support.
             return unsafe { avx2::unpack_z20_avx2(bytes, out) };
         }
     }
@@ -429,6 +474,7 @@ pub(crate) fn pack_w1_4(p: &Poly, out: &mut [u8]) {
             return unsafe { avx512::pack_w1_4_avx512(p, out) };
         }
         if cpuid_avx2::get() {
+            // SAFETY: cpuid_avx2 verified AVX2 support.
             return unsafe { avx2::pack_w1_4_avx2(p, out) };
         }
     }
@@ -438,9 +484,15 @@ pub(crate) fn pack_w1_4(p: &Poly, out: &mut [u8]) {
 #[inline]
 pub(crate) fn pack_w1_6(p: &Poly, out: &mut [u8]) {
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-    if cpuid_avx512::get() {
-        // SAFETY: cpuid_avx512 verified AVX-512F/VL/DQ/BW support; `pack_w1_6_avx512` checks `out.len()`.
-        return unsafe { avx512::pack_w1_6_avx512(p, out) };
+    {
+        if cpuid_avx512::get() {
+            // SAFETY: cpuid_avx512 verified AVX-512F/VL/DQ/BW support; `pack_w1_6_avx512` checks `out.len()`.
+            return unsafe { avx512::pack_w1_6_avx512(p, out) };
+        }
+        if cpuid_avx2::get() {
+            // SAFETY: cpuid_avx2 verified AVX2 support; `pack_w1_6_avx2` checks `out.len()`.
+            return unsafe { avx2::pack_w1_6_avx2(p, out) };
+        }
     }
     crate::packing::pack_w1_6_scalar(p, out);
 }
@@ -454,6 +506,7 @@ pub(crate) fn unpack_t1_shiftl13(bytes: &[u8], out: &mut Poly) {
             return unsafe { avx512::unpack_t1_shiftl13_avx512(bytes, out) };
         }
         if cpuid_avx2::get() {
+            // SAFETY: cpuid_avx2 verified AVX2 support.
             return unsafe { avx2::unpack_t1_shiftl13_avx2(bytes, out) };
         }
     }
