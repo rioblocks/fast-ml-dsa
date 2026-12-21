@@ -1,2 +1,5 @@
 *.priv text eol=lf
 *.pub text eol=lf
+# Checksummed upstream files: never convert line endings, keep out of diffs and language stats.
+tests/vectors/**/*.json -text -diff linguist-vendored
+tests/vectors/SHA256SUMS text eol=lf

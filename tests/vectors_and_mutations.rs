@@ -1,18 +1,7 @@
 //! Cross-engine deterministic vectors, structured signature/key/message/context
 //! mutations, and PKCS#8/SPKI DER mutation tests (S-10).
 //!
-//! # External NIST ACVP & Wycheproof Corpora
-//! Official NIST ACVP (`ML-DSA-keyGen-FIPS204`, `ML-DSA-sigGen-FIPS204`,
-//! `ML-DSA-sigVer-FIPS204`) and Google Wycheproof (`mldsa_*_test.json`) corpora
-//! are not vendored in this repository. To run them locally against this crate:
-//! 1. Download the JSON files from `usnistgov/ACVP-Server` and
-//!    `C2SP/wycheproof` into a scratch directory outside the repo root (so they
-//!    are not packaged).
-//! 2. Feed each vector into `SigningKey::from_seed`, `sign_deterministic`,
-//!    `sign_internal`, `sign_mu_deterministic`, `Signature::decode`,
-//!    `VerifyingKey::verify_encoded`, `verify_encoded_mu`, and
-//!    `verify_with_context`, comparing against expected outputs and
-//!    `ml-dsa 0.1.3` / `libcrux-ml-dsa 0.0.13`.
+//! The official NIST ACVP and Wycheproof vectors are run by `tests/official_vectors.rs`.
 //!
 //! This integration test provides self-contained deterministic cross-engine
 //! vectors (no synthetic NIST hex) plus exhaustive structured mutations for all

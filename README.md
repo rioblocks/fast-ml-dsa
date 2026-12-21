@@ -260,7 +260,7 @@ FIPS 204 deprecates expanded private keys in favor of 32-byte seeds. (At earlier
 
 Three internal source review and dynamic testing rounds (`Claude Mythos 5.2`) have been completed, at `1d5e2b4` (Round 1), `aca8b7e` (Round 2), and `a8c5cb6` (Round 3), followed by remediation of Round 3 findings (`R3-1`–`R3-7`) and a pre-publication check at `8c4f1b6`:
 - **No exploitable cryptographic vulnerability** was found in any round. All Round 1 blockers (`P-1`–`P-3`) and Round 2 findings (`N-1`–`N-9`) were confirmed closed in Round 3.
-- **5,012 NIST ACVP and Wycheproof checks** passed (0 failures, 0 skipped, including all 6 malformed `from_expanded` keys rejected) across 7 configurations: AVX-512, forced AVX2, and forced scalar on Windows; x86-64 Linux; NEON, forced scalar, and no-`simd` on aarch64 under QEMU.
+- **5,012 NIST ACVP and Wycheproof checks** passed (0 failures, 0 skipped, including all 6 malformed `from_expanded` keys rejected) across 7 configurations: AVX-512, forced AVX2, and forced scalar on Windows; x86-64 Linux; NEON, forced scalar, and no-`simd` on aarch64 under QEMU. That audit harness is not published; `tests/official_vectors.rs` runs the official vectors reproducibly and in CI.
 - **480,000 + 6 × 30,000** mutated signature/key/message/context checks and **144,000 + 6 × 36,000** mutated PKCS#8/SPKI DER checks showed zero unauthorized accepts and zero panics, agreeing 100% with `ml-dsa` v0.1.3 and `libcrux-ml-dsa` v0.0.13.
 - **2,403 RNG keygen parity checks** per configuration (6 configs) matched `ml-dsa` v0.1.3 draw-for-draw (same bytes drawn, seed, public key, and RNG state).
 - Guard-page bounds testing on AVX2 and AVX-512 kernels passed with zero faults and bit-for-bit equality against scalar.
@@ -291,7 +291,8 @@ The public API surface, parameter traits, and `src/pkcs8.rs` are adapted from th
 - **Assembly Audit**: Release builds of the fully instantiated `alloc_check` example verified to contain **0 `div`/`idiv` instructions** (both with and without `simd`), **0** AVX2 `vpgather` instructions, and **0** ZMM spills or `memcpy` calls in `ntt_avx512`, `inv_ntt_{tomont,std}_avx512`, and `pack_{z18,z20,w1_6}_avx512`.
 - **Zero-Allocation Audit**: `cargo run --release --example alloc_check` verified `allocs=0 reallocs=0` on all 11 operations across ML-DSA-44, 65, and 87.
 - **`aarch64` NEON Status**: Complete (NTT/InvNTT, polynomial kernels, 2-way Keccak-f[1600], differential test) and verified under **`qemu-aarch64` emulation** (full test suite with NEON, scalar, and `--no-default-features`, `alloc_check`, and audit vector/mutation suites). **Not yet executed on physical ARM hardware.**
-- **External Vectors / Kani**: Official NIST ACVP and Wycheproof JSON corpora are not vendored in the repository (see comments in `tests/vectors_and_mutations.rs` for running them externally). All **9/9 Kani harnesses** in `src/lib.rs` (including real `montgomery_reduce` and `fqmul_precomp` over all `ZETAS`, `F_MONT`, and `F_STD`) are verified under Kani 0.68.0 (CBMC 6.11.0) in Linux Docker and wired into Linux CI.
+  - `official_vectors.rs`: all 1,753 official vectors vendored in [`tests/vectors/`](tests/vectors/README.md) (615 NIST ACVP, 1,138 Wycheproof), including HashML-DSA pre-hash, hedged, external-`mu`, and malformed-key cases. Each vector is checked through several API paths (18,861 checks with all features), none may be skipped, and the files are pinned by SHA-256. The vectors and this test are in the Git repository only, not in the crates.io package.
+- **Kani**: All **9/9 Kani harnesses** in `src/lib.rs` (including real `montgomery_reduce` and `fqmul_precomp` over all `ZETAS`, `F_MONT`, and `F_STD`) are verified under Kani 0.68.0 (CBMC 6.11.0) in Linux Docker and wired into Linux CI.
 
 ## Commands
 
@@ -299,6 +300,7 @@ The public API surface, parameter traits, and `src/pkcs8.rs` are adapted from th
 cargo test --release --all-features
 cargo test --no-default-features
 cargo test --release --all-features --test vectors_and_mutations
+cargo test --release --all-features --test official_vectors
 cargo run --release --example alloc_check
 cargo bench --bench compare
 ```
