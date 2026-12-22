@@ -10,7 +10,8 @@ use crate::poly::{
 };
 
 /// Forward NTT (FIPS 204 Algorithm 41).
-/// Assumes `|p[i]| < Q` on entry; guarantees `|p[i]| <= Q/2 + 8192 < Q` on exit.
+/// Assumes `|p[i]| < Q` on entry; guarantees `|p[i]| <= 4_268_023 < Q` on exit
+/// (`2^22 + 9 * 8191` after 8 NTT layers + `reduce32`).
 pub(crate) fn ntt(p: &mut Poly) {
     let a = &mut p.0;
     let mut k = 0usize;
@@ -164,15 +165,27 @@ pub(crate) fn power2round(a: &Poly, a1: &mut Poly, a0: &mut Poly) {
     }
 }
 
+/// Arithmetic shift that spreads an `i32` sign bit into an all-ones/all-zeros mask.
+const SIGN_SHIFT: u32 = i32::BITS - 1;
+
 /// Branchless FIPS 204 Algorithm 36 `Decompose` for `gamma2 = (q - 1) / 32 = 261_888`.
 /// Requires `a[i]` in `[0, Q)`.
 #[inline(always)]
 pub(crate) const fn decompose_coeff_32(a: i32) -> (i32, i32) {
+    decompose_coeff_32_with(a, SIGN_SHIFT)
+}
+
+/// `decompose_coeff_32` with the sign-mask shift passed in (always `SIGN_SHIFT`).
+///
+/// Mirrors `decompose_coeff_88_with` so LLVM keeps the sign mask arithmetic rather
+/// than lowering it to a conditional jump on secret inputs.
+#[inline(always)]
+const fn decompose_coeff_32_with(a: i32, sign_shift: u32) -> (i32, i32) {
     let mut a1 = (a + 127) >> 7;
     a1 = (a1 * 1025 + (1 << 21)) >> 22;
     a1 &= 15;
     let mut a0 = a - a1 * (2 * GAMMA2_32);
-    a0 -= (((Q - 1) / 2 - a0) >> 31) & Q;
+    a0 -= ((Q - 1) / 2 - a0).wrapping_shr(sign_shift) & Q;
     (a1, a0)
 }
 
@@ -180,18 +193,31 @@ pub(crate) const fn decompose_coeff_32(a: i32) -> (i32, i32) {
 /// Requires `a[i]` in `[0, Q)`.
 #[inline(always)]
 pub(crate) const fn decompose_coeff_88(a: i32) -> (i32, i32) {
+    decompose_coeff_88_with(a, SIGN_SHIFT)
+}
+
+/// `decompose_coeff_88` with the sign-mask shift passed in (always `SIGN_SHIFT`).
+///
+/// When LLVM can see that the shift is 31 it recognizes `((43 - a1) >> 31) & a1` as
+/// `if a1 > 43 { a1 } else { 0 }`, and on x86-64 at `opt-level = 1`, `"s"` and `"z"` it
+/// emits a conditional jump on the secret `a1`. `decompose_88` hides the shift with
+/// `black_box` so the mask stays arithmetic.
+#[inline(always)]
+const fn decompose_coeff_88_with(a: i32, sign_shift: u32) -> (i32, i32) {
     let mut a1 = (a + 127) >> 7;
     a1 = (a1 * 11_275 + (1 << 23)) >> 24;
-    a1 ^= ((43 - a1) >> 31) & a1;
+    a1 ^= (43 - a1).wrapping_shr(sign_shift) & a1;
     let mut a0 = a - a1 * (2 * GAMMA2_88);
-    a0 -= (((Q - 1) / 2 - a0) >> 31) & Q;
+    a0 -= ((Q - 1) / 2 - a0).wrapping_shr(sign_shift) & Q;
     (a1, a0)
 }
 
 /// Vectorized/scalar `decompose` for `gamma2 = (q - 1) / 32`.
 pub(crate) fn decompose_32(a: &Poly, a1: &mut Poly, a0: &mut Poly) {
+    // Hidden once per polynomial, so the loop can still be vectorized.
+    let sign_shift = core::hint::black_box(SIGN_SHIFT);
     for i in 0..256 {
-        let (r1, r0) = decompose_coeff_32(a.0[i]);
+        let (r1, r0) = decompose_coeff_32_with(a.0[i], sign_shift);
         a1.0[i] = r1;
         a0.0[i] = r0;
     }
@@ -199,8 +225,10 @@ pub(crate) fn decompose_32(a: &Poly, a1: &mut Poly, a0: &mut Poly) {
 
 /// Vectorized/scalar `decompose` for `gamma2 = (q - 1) / 88`.
 pub(crate) fn decompose_88(a: &Poly, a1: &mut Poly, a0: &mut Poly) {
+    // Hidden once per polynomial, so the loop can still be vectorized.
+    let sign_shift = core::hint::black_box(SIGN_SHIFT);
     for i in 0..256 {
-        let (r1, r0) = decompose_coeff_88(a.0[i]);
+        let (r1, r0) = decompose_coeff_88_with(a.0[i], sign_shift);
         a1.0[i] = r1;
         a0.0[i] = r0;
     }

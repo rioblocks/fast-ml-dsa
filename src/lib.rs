@@ -4,7 +4,8 @@
 
 //! High-performance pure-Rust implementation of FIPS 204 ML-DSA (formerly CRYSTALS-Dilithium).
 //!
-//! Drop-in compatible with `ml-dsa` v0.1.3 while delivering:
+//! Provides the `ml-dsa` v0.1.3 API, except that `SigningKey` does not implement
+//! `AsRef<VerifyingKey<P>>` or `signature::KeypairRef`, while delivering:
 //! - Zero heap allocations (`#![no_std]`, flat 64-byte aligned inline storage)
 //! - Runtime-dispatched pure-Rust `core::arch` SIMD (AVX-512, AVX2, NEON) with a safe scalar fallback
 //! - Multi-way batched Keccak-f\[1600\] (x8 on AVX-512, x4 on AVX2, x2 on NEON)

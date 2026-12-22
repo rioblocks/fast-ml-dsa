@@ -67,6 +67,80 @@ unsafe fn transpose_8x8_u64(r: [__m512i; 8]) -> [__m512i; 8] {
     }
 }
 
+/// In-register 8x8 `u64` matrix transpose storing directly to `outs[0..active]` with
+/// constant-indexed locals (avoids spilling `[__m512i; 8]` to the stack at `opt-level = 1/s/z`).
+#[inline(always)]
+unsafe fn transpose_store_8x8_u64<const BUF_LEN: usize>(
+    r: [__m512i; 8],
+    outs: &mut [[u8; BUF_LEN]],
+    off: usize,
+    active: usize,
+) {
+    debug_assert!(active <= 8 && outs.len() >= active && off + 64 <= BUF_LEN);
+    // SAFETY: Caller guarantees AVX-512F/DQ, `outs.len() >= active`, and `off + 64 <= BUF_LEN`.
+    unsafe {
+        let t0 = _mm512_unpacklo_epi64(r[0], r[1]);
+        let t1 = _mm512_unpackhi_epi64(r[0], r[1]);
+        let t2 = _mm512_unpacklo_epi64(r[2], r[3]);
+        let t3 = _mm512_unpackhi_epi64(r[2], r[3]);
+        let t4 = _mm512_unpacklo_epi64(r[4], r[5]);
+        let t5 = _mm512_unpackhi_epi64(r[4], r[5]);
+        let t6 = _mm512_unpacklo_epi64(r[6], r[7]);
+        let t7 = _mm512_unpackhi_epi64(r[6], r[7]);
+
+        let u0 = _mm512_shuffle_i32x4::<0x88>(t0, t2);
+        let u2 = _mm512_shuffle_i32x4::<0xDD>(t0, t2);
+        let u1 = _mm512_shuffle_i32x4::<0x88>(t1, t3);
+        let u3 = _mm512_shuffle_i32x4::<0xDD>(t1, t3);
+        let u4 = _mm512_shuffle_i32x4::<0x88>(t4, t6);
+        let u6 = _mm512_shuffle_i32x4::<0xDD>(t4, t6);
+        let u5 = _mm512_shuffle_i32x4::<0x88>(t5, t7);
+        let u7 = _mm512_shuffle_i32x4::<0xDD>(t5, t7);
+
+        let o0 = _mm512_shuffle_i32x4::<0x88>(u0, u4);
+        let o1 = _mm512_shuffle_i32x4::<0x88>(u1, u5);
+        let o2 = _mm512_shuffle_i32x4::<0x88>(u2, u6);
+        let o3 = _mm512_shuffle_i32x4::<0x88>(u3, u7);
+        let o4 = _mm512_shuffle_i32x4::<0xDD>(u0, u4);
+        let o5 = _mm512_shuffle_i32x4::<0xDD>(u1, u5);
+        let o6 = _mm512_shuffle_i32x4::<0xDD>(u2, u6);
+        let o7 = _mm512_shuffle_i32x4::<0xDD>(u3, u7);
+
+        if active == 8 {
+            _mm512_storeu_si512(outs[0].as_mut_ptr().add(off).cast(), o0);
+            _mm512_storeu_si512(outs[1].as_mut_ptr().add(off).cast(), o1);
+            _mm512_storeu_si512(outs[2].as_mut_ptr().add(off).cast(), o2);
+            _mm512_storeu_si512(outs[3].as_mut_ptr().add(off).cast(), o3);
+            _mm512_storeu_si512(outs[4].as_mut_ptr().add(off).cast(), o4);
+            _mm512_storeu_si512(outs[5].as_mut_ptr().add(off).cast(), o5);
+            _mm512_storeu_si512(outs[6].as_mut_ptr().add(off).cast(), o6);
+            _mm512_storeu_si512(outs[7].as_mut_ptr().add(off).cast(), o7);
+        } else {
+            if active >= 1 {
+                _mm512_storeu_si512(outs[0].as_mut_ptr().add(off).cast(), o0);
+            }
+            if active >= 2 {
+                _mm512_storeu_si512(outs[1].as_mut_ptr().add(off).cast(), o1);
+            }
+            if active >= 3 {
+                _mm512_storeu_si512(outs[2].as_mut_ptr().add(off).cast(), o2);
+            }
+            if active >= 4 {
+                _mm512_storeu_si512(outs[3].as_mut_ptr().add(off).cast(), o3);
+            }
+            if active >= 5 {
+                _mm512_storeu_si512(outs[4].as_mut_ptr().add(off).cast(), o4);
+            }
+            if active >= 6 {
+                _mm512_storeu_si512(outs[5].as_mut_ptr().add(off).cast(), o5);
+            }
+            if active >= 7 {
+                _mm512_storeu_si512(outs[6].as_mut_ptr().add(off).cast(), o6);
+            }
+        }
+    }
+}
+
 #[cfg(feature = "zeroize")]
 #[inline(always)]
 unsafe fn zeroize_zmm_state(state: &mut [__m512i; 25]) {
@@ -343,22 +417,34 @@ pub(crate) unsafe fn shake256_66_x8_blocks<const BLOCKS: usize, const BUF_LEN: u
         for b in 0..BLOCKS {
             keccak_f1600_x8(&mut st);
             let base = b * SHAKE256_RATE;
-            let c0 = transpose_8x8_u64([st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7]]);
-            let c1 = transpose_8x8_u64([
-                st[8], st[9], st[10], st[11], st[12], st[13], st[14], st[15],
-            ]);
+            transpose_store_8x8_u64(
+                [st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7]],
+                outs,
+                base,
+                active,
+            );
+            transpose_store_8x8_u64(
+                [
+                    st[8], st[9], st[10], st[11], st[12], st[13], st[14], st[15],
+                ],
+                outs,
+                base + 64,
+                active,
+            );
             _mm512_storeu_si512(last_words.as_mut_ptr().cast(), st[16]);
             for lane in 0..active {
-                let dst = outs[lane].as_mut_ptr().add(base);
-                _mm512_storeu_si512(dst.cast(), c0[lane]);
-                _mm512_storeu_si512(dst.add(64).cast(), c1[lane]);
-                dst.add(128)
+                outs[lane]
+                    .as_mut_ptr()
+                    .add(base + 128)
                     .cast::<u64>()
                     .write_unaligned(last_words[lane].to_le());
             }
         }
         #[cfg(feature = "zeroize")]
         {
+            zeroize_zmm_state(&mut st);
+            // Overwrite any spilled ZMM slots inside `keccak_f1600_x8`'s frame.
+            keccak_f1600_x8(core::hint::black_box(&mut st));
             zeroize_zmm_state(&mut st);
             s8.zeroize();
             last_words.zeroize();

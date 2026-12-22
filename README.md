@@ -1,6 +1,6 @@
 # `fast-ml-dsa`
 
-High-performance, zero-allocation, pure-Rust implementation of **FIPS 204 ML-DSA** (formerly CRYSTALS-Dilithium), drop-in compatible with `ml-dsa` v0.1.3.
+High-performance, zero-allocation, pure-Rust implementation of **FIPS 204 ML-DSA** (formerly CRYSTALS-Dilithium), with the `ml-dsa` v0.1.3 API apart from [two missing trait impls](#ml-dsa-v013-compatible-api).
 
 ## Highlights
 
@@ -17,7 +17,14 @@ High-performance, zero-allocation, pure-Rust implementation of **FIPS 204 ML-DSA
 
 ## Quickstart
 
-### Drop-in `ml-dsa` v0.1.3 API
+### `ml-dsa` v0.1.3 Compatible API
+
+Most code written for `ml-dsa` v0.1.3 compiles unchanged. The exception is code that needs either of these on `SigningKey`, such as generic certificate builders:
+
+- `AsRef<VerifyingKey<P>>`
+- `signature::KeypairRef`
+
+Both must return a reference to a `VerifyingKey`, and `SigningKey` does not store one, so that it does not hold `A_hat` twice. Call `verifying_key()` instead, which returns the key by value.
 
 ```rust
 use fast_ml_dsa::{
@@ -63,7 +70,7 @@ assert!(VerifyingKey::<MlDsa65>::verify_encoded(
 | `simd` | Yes | Enables runtime-dispatched pure-Rust `core::arch` SIMD via `cpufeatures` (on `x86_64`). Disable for `#![forbid(unsafe_code)]`. |
 | `alloc` | Yes | Enables `alloc`-backed trait integrations (`hybrid-array/alloc`, `pkcs8?/alloc`, `signature/alloc`, `zeroize?/alloc`). Core algorithms never allocate. |
 | `getrandom` | Yes | Enables OS-CSPRNG helpers (`common/getrandom`, implies `rand_core`). |
-| `pkcs8` | Yes | Enables PKCS#8 / SPKI key encoding and decoding matching `ml-dsa` v0.1.3. |
+| `pkcs8` | Yes | Enables PKCS#8 / SPKI key encoding and decoding matching `ml-dsa` v0.1.3 (32-byte `seed` form only; RFC 9881 `expandedKey` and `both` forms are rejected). |
 | `zeroize` | Yes\* | Zeroizes secret key material, Keccak sponge states, and temporary sampling/signing buffers on drop/exit (including panic-safe `Zeroizing` drop guards). |
 | `rand_core` | No (via `getrandom`) | Enables `Generate` and randomized signing with caller-supplied RNGs. |
 
@@ -205,7 +212,7 @@ To report a security vulnerability privately, see [`SECURITY.md`](SECURITY.md).
 
 What source review and release assembly inspection confirmed:
 - Zero `div`/`idiv` instructions on any path (Montgomery and Barrett arithmetic throughout).
-- Branch-free `decompose`, `power2round`, `chknorm`, and `make_hint` predicate.
+- Branch-free `decompose`, `power2round`, `chknorm`, and `make_hint` predicate. In `0.1.0`, rustc added a secret-dependent branch to the scalar ML-DSA-44 `decompose` on x86-64 at `opt-level = 1`, `"s"`, and `"z"`; `0.1.1` fixes both `decompose_88` and `decompose_32`, and CI now checks the generated assembly.
 - No secret-indexed memory access in the NTT, InvNTT, or pointwise kernels.
 - Constant-time key and challenge equality comparisons via `ctutils::CtEq`.
 - Redacted `Debug` output for secret keys.
@@ -216,14 +223,14 @@ What is **variable-time by design** (standard FIPS 204 Fiat-Shamir-with-Aborts, 
 - `SampleInBall` and sparse hint-index compaction (`make_hint` appends indices conditionally).
 - Early exits between rejection checks on rejected signing iterations.
 
-No statistical timing test (`dudect`, `ctgrind`, or similar) has been run against this crate yet, and physical side channels (power, EM, fault injection) are out of scope.
+An independent AI review of `0.1.0` ran Valgrind secret-tracking on AVX2 (`opt-level = 3`) and scalar (`opt-level = 1`, `2`, `3`, `"s"`, and `"z"`), finding only the variable-time steps above plus the `decompose_88` branch fixed in `0.1.1`. AVX-512 was not run under Valgrind, no statistical timing test (`dudect`) has been run against this crate yet, and physical side channels (power, EM, fault injection) are out of scope.
 
 ### Secret Wiping (`zeroize`)
 
 `zeroize` is **enabled by default** and wipes:
 - Key structs (`SigningKey`, `ExpandedSigningKey`) in place on drop, including `xi`, `K`, `s1_hat`, `s2_hat`, `t0_hat`, `rho`, and `tr`.
 - Keccak sponge states and temporary signing/sampling/PKCS#8 buffers via in-place `Zeroizing` drop guards (no `drop(guard)` moves) and panic-safe cleanup (`SeedWipeGuard`).
-- Dead stack frames at **`opt-level = 1`, `2`, `3`, and `"s"`** via flat-return construction in never-inlined constructors (including `SigningKey::clone`), verified at **full 16-byte density** by `tests/zeroize_stack.rs` (22 operations × 3 parameter sets = **66/66 clean**, including `SigningKey::clone`, `try_generate_from_rng` with both ZST and non-ZST errors, `sign_randomized` with `rnd` checking, `*_into`, and post-scan input/output deallocation, guarded by 3 positive controls) on Windows (**Rust 1.92 and 1.100**); the prior 63/63 pre-publication check also passed on x86-64 Linux (Rust 1.89 and 1.100) and aarch64 QEMU. CI enforces `opt-level = 2`, `3`, and `"s"` on stable, and `opt-level = 3` on Rust 1.89. Whether a dead copy is left depends on compiler code generation, so this is a tested property of those compiler versions, not a language guarantee.
+- Dead stack frames at **`opt-level = 1`, `2`, `3`, and `"s"`** via flat-return construction in never-inlined constructors (including `SigningKey::clone`), direct transpose/word stores and `#[inline(never)]` zero-state Keccak register-spill scrubs (fixing `0.1.0` `ExpandMask` fragments across AVX-512, AVX2, and scalar), verified at **full 16-byte density** plus **8-byte raw `ExpandMask` chunks** by `tests/zeroize_stack.rs` (22 operations × 3 parameter sets = **66/66 clean**, including `SigningKey::clone`, `try_generate_from_rng` with both ZST and non-ZST errors, `sign_randomized` with `rnd` checking, `rho''_internal`, signing masks `y`, full 5-block raw `ExpandMask` output, `*_into`, and post-scan input/output deallocation, guarded by 3 positive controls) on Windows (**Rust 1.100** across AVX-512, forced AVX2, and forced scalar at `opt-level = 1`, `2`, `3`, and `"s"`, plus **Rust 1.92** at `opt-level = 3`); the prior 63/63 pre-publication check also passed on x86-64 Linux (Rust 1.89 and 1.100) and aarch64 QEMU. CI enforces `opt-level = 1`, `2`, `3`, and `"s"` on stable, and `opt-level = 3` on Rust 1.89. Whether a dead copy is left depends on compiler code generation, so this is a tested property of those compiler versions, not a language guarantee.
 
 **Profile-dependent limits & caveats:**
 - **`opt-level = "z"`:** by-value `to_expanded()` and `generate_keypair_encoded()` leave `K` and a full encoded private key on the stack (152–308 16-byte chunks). The caller-buffer variants (`ExpandedSigningKey::to_expanded_into`, `SigningKey::generate_keypair_encoded_into`) eliminate the full copy and `K`, but still leave 8–11 residual 16-byte chunks at `opt-level = "z"`; `from_seed`, `try_generate_from_rng`, and `from_pkcs8_der` leave 2–3 chunks on all three parameter sets.
@@ -253,7 +260,7 @@ Keys, expanded matrices, and signing/verification scratch buffers live entirely 
 ### Expanded Signing Key Validation
 
 FIPS 204 deprecates expanded private keys in favor of 32-byte seeds. (At earlier audited revision `1d5e2b4`, `ExpandedSigningKey::from_expanded` skipped `[-η, η]` range checking.) Current behavior:
-- `ExpandedSigningKey::try_from_expanded` validates every `s1` and `s2` coefficient without early exit and returns `Err` on out-of-range inputs.
+- `ExpandedSigningKey::try_from_expanded` validates every `s1` and `s2` coefficient without early exit and returns `Err` on out-of-range inputs. Consistent with `ml-dsa` v0.1.3, it does not verify that `tr` or `t0` are consistent with `s1` and `s2`; treat expanded keys as trusted input only (or verify against `verifying_key()`).
 - Deprecated `ExpandedSigningKey::from_expanded` calls `try_from_expanded` and panics on invalid input, matching `ml-dsa` v0.1.3.
 
 ### Audit Status
@@ -268,6 +275,7 @@ Three internal source review and dynamic testing rounds (`Claude Mythos 5.2`) ha
 - **MSRV Rust 1.89** checked on `x86_64` Linux (`cargo check --all-features`, `--no-default-features`, `--all-targets`, and the release test suite); CI checks `--all-features` and `--no-default-features` and runs the dead-stack residue test on Rust 1.89.
 - **Round 3 remediation fixes** replaced the large-frame probe in `tests/zeroize_stack.rs` with a lossless tiny-frame pointer copier + doubled canary so x86-64 Linux passes (`R3-1`), built `SigningKey::clone` in place (`R3-2`), removed the redundant `scrub_stack` helper and exposed `generate_keypair_encoded_into` / `to_expanded_into` (`R3-3`), added `SigningKey::generate` and raised debug stack tests to 1 MiB (`R3-4`), upgraded `tests/zeroize_stack.rs` to full 16-byte density across 21 operations × 3 levels = **63/63 clean** on Windows and x86-64 Linux at `opt-level = 1`, `2`, `3`, and `"s"` (`R3-5`), corrected README wiping/MSRV/benchmark docs (`R3-6`), and silenced forced-scalar dead-code warnings (`R3-7`).
 - **Pre-publication check fixes** corrected a quickstart example that did not compile (README examples now run as doctests), removed a private-key copy that `SigningKey::clone` still left on the stack when built with Rust 1.89–1.91, and extended `tests/zeroize_stack.rs` to scan the stack frame the library returns into, which it previously missed.
+- **Independent AI audit of `v0.1.0` (`326da43`)** reported 0 Critical, 0 High, 0 Medium, 4 Low (`L1`–`L4`), and 7 Informational findings, with no cryptographic or FIPS 204 deviations. All 4 Low findings are fixed in `0.1.1`: `L1` (`black_box` shift mask in scalar `decompose_88`/`decompose_32` + CI assembly check), `L2` (exhaustive field-level `wipe_tests` + `y`/raw `ExpandMask`/`rho''_internal` scanning in `tests/zeroize_stack.rs`), `L3` (documented missing `AsRef<VerifyingKey<P>>` and `signature::KeypairRef`), and `L4` (eliminated dead-stack `ExpandMask` fragments across AVX-512, AVX2, and scalar via `transpose_store_8x8_u64`, `last_words` zeroizing, direct byte stores, and `#[inline(never)]` zero-state Keccak register-spill scrubs, verified at 8-byte granularity). Informational items (`try_from_expanded` trust note, seed-only PKCS#8 note, boundary `eta=2`/`eta=4` and `ctx.len() == 256` tests, `--locked` in CI, corrected NTT/`reduce32` bound comments, and `.gitattributes` LF normalization) are also addressed in `0.1.1`.
 
 **Disclaimer:** These reviews were performed by a single AI reviewer (with two independent second readings of the SIMD and Keccak code in Round 1). They are **not a formal proof and not a substitute for an independent external human cryptographic audit**.
 
@@ -287,7 +295,7 @@ The public API surface, parameter traits, and `src/pkcs8.rs` are adapted from th
   - `vectors_and_mutations.rs`: deterministic cross-engine vectors (external, internal, external-`mu`), structured signature/key/message/context mutations (`z` boundary checks and 12 hint corruption classes), and mutated PKCS#8/SPKI DER tests matching `ml-dsa 0.1.3`.
   - `kat.rs`, `key_cache.rs`, `pkcs8.rs`, `proptests.rs`.
   - `stack.rs`: passes inside a 512 KB thread stack in `--release` and 1 MiB at `opt-level = 0` debug (covering `from_seed`, `generate`, signing, cold/warm verify, `try_from_expanded`, and PKCS#8 decoding).
-  - `zeroize_stack.rs`: full-density 16-byte dead-stack residue scan using a lossless tiny-frame pointer copier, heap-held inputs and outputs dropped only after scanning, lexical in-place drops (zero `unsafe` in the drop path), `rnd` and non-ZST-error `try_generate_from_rng` coverage, and three positive controls (including caller-frame and unpadded callee-top canaries) across 22 operations × 3 parameter sets (**66/66 clean** on Windows with Rust 1.92 and 1.100 at `opt-level = 1`, `2`, `3`, and `"s"`, forced AVX2, and forced scalar; prior 63/63 pre-publication check passed on x86-64 Linux with Rust 1.89 and 1.100 and aarch64 QEMU).
+  - `zeroize_stack.rs`: full-density 16-byte + 8-byte raw `ExpandMask` dead-stack residue scan using a lossless tiny-frame pointer copier, heap-held inputs and outputs dropped only after scanning, lexical in-place drops (zero `unsafe` in the drop path), `rnd`, `rho''_internal`, `y`, full 5-block raw `ExpandMask`, and non-ZST-error `try_generate_from_rng` coverage, and three positive controls (including caller-frame and unpadded callee-top canaries) across 22 operations × 3 parameter sets (**66/66 clean** on Windows with Rust 1.100 across AVX-512, forced AVX2, and forced scalar at `opt-level = 1`, `2`, `3`, and `"s"`, plus Rust 1.92 at `opt-level = 3`; prior 63/63 pre-publication check passed on x86-64 Linux with Rust 1.89 and 1.100 and aarch64 QEMU). Plus exhaustive field-level `wipe_tests` in `src/signing.rs` checking `SignScratch`, `ExpandedSigningKey`, and `SigningKey` are zeroed on drop.
 - **Assembly Audit**: Release builds of the fully instantiated `alloc_check` example verified to contain **0 `div`/`idiv` instructions** (both with and without `simd`), **0** AVX2 `vpgather` instructions, and **0** ZMM spills or `memcpy` calls in `ntt_avx512`, `inv_ntt_{tomont,std}_avx512`, and `pack_{z18,z20,w1_6}_avx512`.
 - **Zero-Allocation Audit**: `cargo run --release --example alloc_check` verified `allocs=0 reallocs=0` on all 11 operations across ML-DSA-44, 65, and 87.
 - **`aarch64` NEON Status**: Complete (NTT/InvNTT, polynomial kernels, 2-way Keccak-f[1600], differential test) and verified under **`qemu-aarch64` emulation** (full test suite with NEON, scalar, and `--no-default-features`, `alloc_check`, and audit vector/mutation suites). **Not yet executed on physical ARM hardware.**

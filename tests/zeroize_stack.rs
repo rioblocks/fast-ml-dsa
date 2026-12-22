@@ -10,9 +10,12 @@
 //! stack region via a tiny-frame pointer copy (avoiding large-frame stack probes
 //! that overwrite dead stack bytes on x86-64 Linux).
 //!
-//! Searches for `xi`, `K`, `rho'`, `rho''`, `rnd`, **every** non-zero wiped 16-byte
-//! chunk of `ExpandedSigningKey` (`s1_hat`, `s2_hat`, `t0_hat`), and **every**
-//! non-zero 16-byte chunk of packed `to_expanded()[128..]`.
+//! Searches for `xi`, `K`, `rho'`, `rho''`, `rho''_det`, `rho''_internal`, `rnd`,
+//! **every** non-zero wiped 16-byte chunk of `ExpandedSigningKey` (`s1_hat`, `s2_hat`,
+//! `t0_hat`), **every** non-zero 16-byte chunk of packed `to_expanded()[128..]`, and
+//! the signing masks `y` — both as `i32` coefficients (16-byte chunks) and as full
+//! 5-block raw `ExpandMask` output (both 16-byte and 8-byte chunks). A leaked `y`
+//! gives up `s1`, because the published signature contains `z = y + c * s1`.
 //!
 //! Always runs drop-in-place and positive-control canary checks. The
 //! dead-stack zero-residue assertions run in optimized (non-debug) builds,
@@ -142,6 +145,8 @@ struct NeedleSet {
     named: Vec<(&'static str, Vec<u8>)>,
     chunks16: HashSet<[u8; 16]>,
     prefix2: Box<[bool; 65536]>,
+    chunks8: HashSet<[u8; 8]>,
+    prefix20_8: Box<[u64; 16384]>,
 }
 
 impl NeedleSet {
@@ -150,6 +155,8 @@ impl NeedleSet {
             named: Vec::new(),
             chunks16: HashSet::new(),
             prefix2: Box::new([false; 65536]),
+            chunks8: HashSet::new(),
+            prefix20_8: Box::new([0u64; 16384]),
         }
     }
 
@@ -164,6 +171,14 @@ impl NeedleSet {
             let pfx = u16::from_le_bytes([chunk[0], chunk[1]]) as usize;
             self.prefix2[pfx] = true;
             self.chunks16.insert(chunk);
+        }
+    }
+
+    fn push_chunk8(&mut self, chunk: [u8; 8]) {
+        if chunk.iter().any(|&b| b != chunk[0]) {
+            let pfx = (u32::from_le_bytes([chunk[0], chunk[1], chunk[2], 0]) & 0xF_FFFF) as usize;
+            self.prefix20_8[pfx >> 6] |= 1u64 << (pfx & 63);
+            self.chunks8.insert(chunk);
         }
     }
 }
@@ -255,6 +270,29 @@ fn scan_region(region: &[u8], needles: &NeedleSet) -> Vec<(&'static str, usize)>
         }
     }
 
+    if !needles.chunks8.is_empty() && touched.len() >= 8 {
+        let mut chunk8_hits = 0usize;
+        let mut i = 0usize;
+        while i + 8 <= touched.len() {
+            let pfx =
+                (u32::from_le_bytes([touched[i], touched[i + 1], touched[i + 2], 0]) & 0xF_FFFF)
+                    as usize;
+            if (needles.prefix20_8[pfx >> 6] & (1u64 << (pfx & 63))) != 0 {
+                let mut arr = [0u8; 8];
+                arr.copy_from_slice(&touched[i..i + 8]);
+                if needles.chunks8.contains(&arr) {
+                    chunk8_hits += 1;
+                    i += 8;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        if chunk8_hits > 0 {
+            hits.push(("mask_8b_chunks", chunk8_hits));
+        }
+    }
+
     hits
 }
 
@@ -275,8 +313,46 @@ fn derive_seed_parts<P: MlDsaParams>(xi: &Seed) -> ([u8; 32], [u8; 64], [u8; 32]
     (rho, rhop, k)
 }
 
-/// Collect `xi`, `K`, `rho'`, `rho''`, every non-zero wiped 16-byte chunk of
-/// `ExpandedSigningKey`, and every non-zero 16-byte chunk of packed `to_expanded()[128..]`.
+/// Signing attempts whose masks are searched for. Each attempt succeeds with probability
+/// of at least about 0.2, and the inputs are fixed, so the last one is always covered.
+#[cfg(not(debug_assertions))]
+const MASK_ATTEMPTS: u16 = 100;
+#[cfg(debug_assertions)]
+const MASK_ATTEMPTS: u16 = 4;
+
+/// Add every 8-byte and 16-byte chunk of the full 5-block raw `ExpandMask` SHAKE256 output
+/// and every 16-byte chunk of the unpacked `y` coefficients (`i32`) derived from `rhopp`.
+fn push_mask_needles<P: MlDsaParams>(needles: &mut NeedleSet, rhopp: &[u8; 64]) {
+    let bits = P::GAMMA1.trailing_zeros() as usize + 1;
+    let mut raw = [0u8; 5 * 136];
+    for nonce in 0..MASK_ATTEMPTS * P::L as u16 {
+        let mut h = Shake256::default();
+        h.update(rhopp);
+        h.update(&nonce.to_le_bytes());
+        h.finalize_xof().read(&mut raw);
+        for chunk in raw.chunks_exact(8) {
+            needles.push_chunk8(chunk.try_into().unwrap());
+        }
+        for chunk in raw.chunks_exact(16) {
+            needles.push_chunk16(chunk.try_into().unwrap());
+        }
+        let mut y = Vec::with_capacity(1024);
+        for i in 0..256 {
+            let t = (0..bits).fold(0i32, |t, b| {
+                let pos = i * bits + b;
+                t | (i32::from((raw[pos / 8] >> (pos % 8)) & 1) << b)
+            });
+            y.extend_from_slice(&(P::GAMMA1 - t).to_le_bytes());
+        }
+        for chunk in y.chunks_exact(16) {
+            needles.push_chunk16(chunk.try_into().unwrap());
+        }
+    }
+}
+
+/// Collect `xi`, `K`, `rho'`, `rho''`, `rho''_det`, `rho''_internal`, `rnd`, every non-zero
+/// wiped 16-byte chunk of `ExpandedSigningKey`, every non-zero 16-byte chunk of packed
+/// `to_expanded()[128..]`, and the signing masks `y` (16-byte and 8-byte raw `ExpandMask`).
 #[allow(deprecated)]
 fn collect_secret_needles<P: MlDsaParams>(
     xi: &Seed,
@@ -323,6 +399,24 @@ fn collect_secret_needles<P: MlDsaParams>(
     let mut rhopp_det = [0u8; 64];
     rhopp_det_h.finalize_xof().read(&mut rhopp_det);
     needles.push_named("rho''_det", rhopp_det.to_vec());
+
+    // `sign_internal(&[msg], rnd)` hashes `msg` without the context prefix.
+    let mut mu_int_h = Shake256::default();
+    mu_int_h.update(&tr);
+    mu_int_h.update(msg);
+    let mut mu_int = [0u8; 64];
+    mu_int_h.finalize_xof().read(&mut mu_int);
+    let mut rhopp_int_h = Shake256::default();
+    rhopp_int_h.update(&k);
+    rhopp_int_h.update(rnd.as_slice());
+    rhopp_int_h.update(&mu_int);
+    let mut rhopp_int = [0u8; 64];
+    rhopp_int_h.finalize_xof().read(&mut rhopp_int);
+    needles.push_named("rho''_internal", rhopp_int.to_vec());
+
+    for r in [&rhopp, &rhopp_det, &rhopp_int] {
+        push_mask_needles::<P>(&mut needles, r);
+    }
 
     // Snapshot ExpandedSigningKey bytes before and after drop_in_place.
     let mut esk_copy = ManuallyDrop::new(sk.expanded_key().clone());

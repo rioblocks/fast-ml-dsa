@@ -191,7 +191,7 @@ pub(crate) fn shake256_66_x8_blocks<const BLOCKS: usize, const BUF_LEN: usize>(
     }
     #[allow(unreachable_code)]
     for i in 0..active {
-        let _ = scalar::shake256_66_squeeze_blocks::<BLOCKS>(rhop, nonces[i], &mut outs[i]);
+        scalar::shake256_66_squeeze_only::<BLOCKS>(rhop, nonces[i], &mut outs[i]);
     }
 }
 

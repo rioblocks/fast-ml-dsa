@@ -160,8 +160,8 @@ pub(crate) const fn fqmul_precomp(a: i32, b: i32, b_qinv: i32) -> i32 {
     (hi_ab - hi_tq) as i32
 }
 
-/// Barrett-like shift-only reduction: leaves `r ≡ a (mod q)` with `|r| <= q/2 + ~8192`
-/// for `|a| < 2^31 - 2^22`.
+/// Barrett-like shift-only reduction: leaves `r ≡ a (mod q)` with `|r| <= 2^22 + |t| * 8191`
+/// (`<= 4_268_023` for `|a| < 9 * Q`, and strictly `< Q` for `|a| < 2^31 - 2^22`).
 #[inline(always)]
 pub(crate) const fn reduce32(a: i32) -> i32 {
     let t = (a + (1 << 22)) >> 23;

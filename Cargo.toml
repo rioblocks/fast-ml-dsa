@@ -1,6 +1,6 @@
 [package]
 name = "fast-ml-dsa"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.89"
 description = "High-performance pure Rust implementation of FIPS 204 ML-DSA with runtime-dispatched AVX-512/AVX2/NEON SIMD and zero-allocation flat storage"

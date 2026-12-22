@@ -1,4 +1,7 @@
 //! PKCS#8 private key and SPKI public key encoding support.
+//!
+//! Private key import/export uses the 32-byte `seed` form only, matching `ml-dsa` v0.1.3.
+//! The RFC 9881 `expandedKey` and `both` forms are rejected.
 
 use crate::{
     EncodedVerifyingKey, ExpandedSigningKey, MlDsa44, MlDsa65, MlDsa87, MlDsaParams, Signature,

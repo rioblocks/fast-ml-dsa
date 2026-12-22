@@ -225,7 +225,7 @@ dependencies = [
 
 [[package]]
 name = "fast-ml-dsa"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "const-oid",
  "cpufeatures",

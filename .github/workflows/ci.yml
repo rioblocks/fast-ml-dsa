@@ -60,29 +60,30 @@ jobs:
         env:
           RUSTFLAGS: ${{ matrix.rustflags }}
           FAST_ML_DSA_REQUIRE_SIMD: ${{ matrix.require_simd }}
-        run: cargo test ${{ matrix.test_args }}
+        run: cargo test --locked ${{ matrix.test_args }}
 
       - name: Run stack tests (512 KB release, 1 MiB opt-level=0 debug)
         if: matrix.extra_checks
         run: |
-          cargo test --release --test stack --all-features
-          CARGO_PROFILE_TEST_OPT_LEVEL=0 cargo test --test stack --all-features
+          cargo test --locked --release --test stack --all-features
+          CARGO_PROFILE_TEST_OPT_LEVEL=0 cargo test --locked --test stack --all-features
 
-      - name: Verify dead-stack wiping across opt-levels (2 and s)
+      - name: Verify dead-stack wiping across opt-levels (1, 2, and s)
         if: matrix.extra_checks
         run: |
-          CARGO_PROFILE_RELEASE_OPT_LEVEL=2 cargo test --release --all-features --test zeroize_stack
-          CARGO_PROFILE_RELEASE_OPT_LEVEL=s cargo test --release --all-features --test zeroize_stack
+          CARGO_PROFILE_RELEASE_OPT_LEVEL=1 cargo test --locked --release --all-features --test zeroize_stack
+          CARGO_PROFILE_RELEASE_OPT_LEVEL=2 cargo test --locked --release --all-features --test zeroize_stack
+          CARGO_PROFILE_RELEASE_OPT_LEVEL=s cargo test --locked --release --all-features --test zeroize_stack
 
       - name: Verify zero heap allocations
         if: matrix.extra_checks
-        run: cargo run --release --example alloc_check
+        run: cargo run --locked --release --example alloc_check
 
       - name: Audit instantiated alloc_check release assembly for 0 div/idiv instructions
         if: matrix.extra_checks
         run: |
           cargo clean -p fast-ml-dsa --release
-          cargo rustc --example alloc_check --release -- --emit=asm
+          cargo rustc --locked --example alloc_check --release -- --emit=asm
           asm_file="$(find target/release -name 'alloc_check*.s' -printf '%T@ %p\n' | sort -nr | head -n 1 | cut -d' ' -f2-)"
           [ -n "$asm_file" ] || { echo "ERROR: no alloc_check*.s found under target/release"; exit 1; }
           echo "Auditing $asm_file"
@@ -92,11 +93,34 @@ jobs:
         if: matrix.extra_checks
         run: |
           cargo clean -p fast-ml-dsa --release
-          cargo rustc --example alloc_check --release --no-default-features -- --emit=asm
+          cargo rustc --locked --example alloc_check --release --no-default-features -- --emit=asm
           asm_file="$(find target/release -name 'alloc_check*.s' -printf '%T@ %p\n' | sort -nr | head -n 1 | cut -d' ' -f2-)"
           [ -n "$asm_file" ] || { echo "ERROR: no alloc_check*.s found under target/release"; exit 1; }
           echo "Auditing $asm_file"
           awk '/^[[:space:]]+(div|idiv)(b|w|l|q)?[[:space:]]/ { print; found=1 } END { if (found) exit 1; print "OK: 0 div/idiv instructions" }' "$asm_file"
+
+      # LLVM can turn a sign mask into a jump on the secret, depending on the opt-level.
+      - name: Check scalar decompose_88 and decompose_32 for secret-dependent branches
+        if: matrix.extra_checks
+        run: |
+          for opt in 1 s z; do
+            dir="target/decompose-$opt"
+            CARGO_PROFILE_RELEASE_OPT_LEVEL="$opt" cargo rustc --locked --lib --release --no-default-features --target-dir "$dir" -- --emit=asm -C codegen-units=1
+            asm_file="$(find "$dir/release" -name 'fast_ml_dsa-*.s' -printf '%T@ %p\n' | sort -nr | head -n 1 | cut -d' ' -f2-)"
+            [ -n "$asm_file" ] || { echo "ERROR: no fast_ml_dsa-*.s found under $dir/release"; exit 1; }
+            for fn in 6scalar12decompose_88 6scalar12decompose_32; do
+              # The loop itself needs one conditional jump. Anything more is a branch on data.
+              awk -v opt="$opt" -v fn="$fn" '
+                /^[^[:space:]]/ && index($0, fn) && /:$/ { infn=1; found=1 }
+                /^\.Lfunc_end/ { infn=0 }
+                infn && /^[[:space:]]+j/ && !/^[[:space:]]+jmp/ { print; n++ }
+                END {
+                  if (!found) { print "ERROR: " fn " not found at opt-level " opt; exit 1 }
+                  if (n != 1) { print "ERROR: " fn ": " n+0 " conditional jumps at opt-level " opt ", expected 1"; exit 1 }
+                  print "OK: " fn " has only the loop branch at opt-level " opt
+                }' "$asm_file"
+            done
+          done
 
       - name: Inspect package contents (P-1 allow-list check)
         if: matrix.extra_checks
@@ -118,10 +142,10 @@ jobs:
           key: wasm32
 
       - name: Check wasm32 (--no-default-features --features simd)
-        run: cargo check --target wasm32-unknown-unknown --no-default-features --features simd
+        run: cargo check --locked --target wasm32-unknown-unknown --no-default-features --features simd
 
       - name: Check wasm32 (--no-default-features --features simd,alloc,pkcs8,zeroize,rand_core)
-        run: cargo check --target wasm32-unknown-unknown --no-default-features --features simd,alloc,pkcs8,zeroize,rand_core
+        run: cargo check --locked --target wasm32-unknown-unknown --no-default-features --features simd,alloc,pkcs8,zeroize,rand_core
 
   aarch64-qemu:
     name: aarch64-unknown-linux-gnu (qemu-aarch64)
@@ -149,9 +173,9 @@ jobs:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: qemu-aarch64
           QEMU_LD_PREFIX: /usr/aarch64-linux-gnu
         run: |
-          cargo test --target aarch64-unknown-linux-gnu --release --all-features
-          cargo test --target aarch64-unknown-linux-gnu --release --no-default-features
-          cargo run --target aarch64-unknown-linux-gnu --release --example alloc_check
+          cargo test --locked --target aarch64-unknown-linux-gnu --release --all-features
+          cargo test --locked --target aarch64-unknown-linux-gnu --release --no-default-features
+          cargo run --locked --target aarch64-unknown-linux-gnu --release --example alloc_check
 
   msrv:
     name: MSRV 1.89
@@ -167,14 +191,14 @@ jobs:
           key: msrv-1.89
 
       - name: Check default features on Rust 1.89
-        run: cargo check --all-features
+        run: cargo check --locked --all-features
 
       - name: Check --no-default-features on Rust 1.89
-        run: cargo check --no-default-features
+        run: cargo check --locked --no-default-features
 
       # Dead stack copies depend on code generation, so test the oldest supported compiler too.
       - name: Dead-stack residue test on Rust 1.89
-        run: cargo test --release --all-features --test zeroize_stack
+        run: cargo test --locked --release --all-features --test zeroize_stack
 
   kani:
     name: Kani formal verification

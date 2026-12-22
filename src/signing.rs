@@ -963,7 +963,10 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
     /// early exit. Returns [`Error`] if any coefficient is out of range (any partially
     /// decoded key state is zeroized on drop when feature `zeroize` is enabled).
     ///
-    /// Note: prefer seed-based keys ([`ExpandedSigningKey::from_seed`]) for new code.
+    /// **Note:** consistent with `ml-dsa` v0.1.3, this does not verify that `tr` or `t0`
+    /// are consistent with `s1` and `s2`. Only pass trusted expanded key bytes (or check
+    /// the derived `verifying_key()`). Prefer seed-based keys
+    /// ([`ExpandedSigningKey::from_seed`]) for new code.
     #[inline(never)]
     pub fn try_from_expanded(enc: &ExpandedSigningKeyBytes<P>) -> Result<Self, Error> {
         Self::validate_expanded_inner(enc)?;
@@ -1179,3 +1182,142 @@ impl<P: MlDsaParams> Drop for ExpandedSigningKey<P> {
 
 #[cfg(feature = "zeroize")]
 impl<P: MlDsaParams> ZeroizeOnDrop for ExpandedSigningKey<P> {}
+
+// Reads dropped storage through `ManuallyDrop::drop` (unsafe), so it needs a build that allows `unsafe`.
+#[cfg(all(test, feature = "zeroize", feature = "simd"))]
+mod wipe_tests {
+    use super::*;
+    use crate::{MlDsa44, MlDsa65, MlDsa87};
+    use core::mem::ManuallyDrop;
+
+    const FILL: i32 = 0x5A5A_5A5A;
+
+    fn is_zero(polys: &[Poly]) -> bool {
+        polys.iter().all(|p| p.0.iter().all(|&c| c == 0))
+    }
+
+    /// The patterns below name every field, so adding one without deciding whether it is
+    /// wiped fails to compile.
+    fn sign_scratch_is_wiped<P: MlDsaParams>() {
+        let mut scratch = ManuallyDrop::new(SignScratch::<P>::zeroed());
+        {
+            let SignScratch {
+                rhopp,
+                c_tilde,
+                w1_buf,
+                y,
+                y_hat_or_z,
+                w_poly,
+                w1,
+                w0_or_r0,
+                ct0,
+                c,
+                tmp,
+                h_in,
+            } = &mut *scratch;
+            rhopp.fill(0x5A);
+            c_tilde.fill(0x5A);
+            w1_buf.as_mut().fill(0x5A);
+            for v in [y.as_mut(), y_hat_or_z.as_mut(), w1.as_mut(), w0_or_r0.as_mut()] {
+                v.fill(Poly([FILL; 256]));
+            }
+            for p in [w_poly, ct0, c, tmp, h_in] {
+                *p = Poly([FILL; 256]);
+            }
+        }
+        core::hint::black_box(&mut *scratch);
+        // SAFETY: dropped exactly once. The fields are plain arrays with no drop glue, so
+        // their storage stays initialized and readable afterwards.
+        unsafe { ManuallyDrop::drop(&mut scratch) };
+        let SignScratch {
+            rhopp,
+            c_tilde,
+            w1_buf,
+            y,
+            y_hat_or_z,
+            w_poly,
+            w1,
+            w0_or_r0,
+            ct0,
+            c,
+            tmp,
+            h_in,
+        } = core::hint::black_box(&*scratch);
+        assert!(rhopp.iter().all(|&b| b == 0), "rho'' not wiped");
+        assert!(c_tilde.iter().all(|&b| b == 0), "c_tilde not wiped");
+        assert!(w1_buf.as_ref().iter().all(|&b| b == 0), "w1_buf not wiped");
+        assert!(is_zero(y.as_ref()), "y not wiped");
+        assert!(is_zero(y_hat_or_z.as_ref()), "y_hat/z not wiped");
+        assert!(is_zero(w1.as_ref()), "w1 not wiped");
+        assert!(is_zero(w0_or_r0.as_ref()), "w0/r0 not wiped");
+        assert!(
+            is_zero(&[*w_poly, *ct0, *c, *tmp, *h_in]),
+            "scratch poly not wiped"
+        );
+    }
+
+    fn assert_expanded_key_zeroed<P: MlDsaParams>(key: &ExpandedSigningKey<P>) {
+        // `a_hat` is expanded from the public `rho`, so it is not wiped.
+        let ExpandedSigningKey {
+            rho,
+            k,
+            tr,
+            s1_hat,
+            s2_hat,
+            t0_hat,
+            a_hat: _,
+        } = core::hint::black_box(key);
+        assert!(rho.iter().all(|&b| b == 0), "rho not wiped");
+        assert!(k.iter().all(|&b| b == 0), "K not wiped");
+        assert!(tr.iter().all(|&b| b == 0), "tr not wiped");
+        assert!(is_zero(s1_hat.as_ref()), "s1_hat not wiped");
+        assert!(is_zero(s2_hat.as_ref()), "s2_hat not wiped");
+        assert!(is_zero(t0_hat.as_ref()), "t0_hat not wiped");
+    }
+
+    fn expanded_key_is_wiped<P: MlDsaParams>() {
+        let mut key = ManuallyDrop::new(ExpandedSigningKey::<P>::from_seed(&Seed::from([7; 32])));
+        assert!(!is_zero(key.s1_hat.as_ref()));
+        assert!(!is_zero(key.s2_hat.as_ref()));
+        assert!(!is_zero(key.t0_hat.as_ref()));
+        // SAFETY: as above.
+        unsafe { ManuallyDrop::drop(&mut key) };
+        assert_expanded_key_zeroed(&key);
+    }
+
+    fn signing_key_is_wiped<P: MlDsaParams>() {
+        let mut key = ManuallyDrop::new(SigningKey::<P>::from_seed(&Seed::from([9; 32])));
+        assert!(key.seed.iter().any(|&b| b != 0));
+        assert!(!is_zero(key.expanded_key.s1_hat.as_ref()));
+        // SAFETY: as above; `SigningKey::drop` wipes `seed` and Rust drops `expanded_key` in place.
+        unsafe { ManuallyDrop::drop(&mut key) };
+        let SigningKey {
+            seed,
+            expanded_key,
+            t1_packed: _,
+        } = core::hint::black_box(&*key);
+        assert!(seed.iter().all(|&b| b == 0), "seed not wiped");
+        assert_expanded_key_zeroed(expanded_key);
+    }
+
+    #[test]
+    fn sign_scratch_is_wiped_on_drop() {
+        sign_scratch_is_wiped::<MlDsa44>();
+        sign_scratch_is_wiped::<MlDsa65>();
+        sign_scratch_is_wiped::<MlDsa87>();
+    }
+
+    #[test]
+    fn expanded_key_is_wiped_on_drop() {
+        expanded_key_is_wiped::<MlDsa44>();
+        expanded_key_is_wiped::<MlDsa65>();
+        expanded_key_is_wiped::<MlDsa87>();
+    }
+
+    #[test]
+    fn signing_key_is_wiped_on_drop() {
+        signing_key_is_wiped::<MlDsa44>();
+        signing_key_is_wiped::<MlDsa65>();
+        signing_key_is_wiped::<MlDsa87>();
+    }
+}

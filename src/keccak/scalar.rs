@@ -275,8 +275,17 @@ fn xor_block_words<const RATE: usize>(s: &mut [u64; 25], block: &[u8]) {
 #[inline(always)]
 fn store_block_words<const RATE: usize>(s: &[u64; 25], out: &mut [u8]) {
     let words = RATE / 8;
-    for (&src, chunk) in s[..words].iter().zip(out.chunks_exact_mut(8)) {
-        chunk.copy_from_slice(&src.to_le_bytes());
+    for w in 0..words {
+        let b = s[w].to_le_bytes();
+        let dst = &mut out[w * 8..w * 8 + 8];
+        dst[0] = b[0];
+        dst[1] = b[1];
+        dst[2] = b[2];
+        dst[3] = b[3];
+        dst[4] = b[4];
+        dst[5] = b[5];
+        dst[6] = b[6];
+        dst[7] = b[7];
     }
 }
 
@@ -470,6 +479,52 @@ pub(crate) fn shake128_34_squeeze_blocks<const BLOCKS: usize>(
     st
 }
 
+#[inline(never)]
+fn keccak_f1600_x1_noinline(state: &mut [u64; 25]) {
+    keccak_f1600_x1(state);
+}
+
+/// Absorb a 66-byte seed (`rhop || nonce_le`) into SHAKE256, squeeze `BLOCKS` full blocks,
+/// and scrub the permutation frame without returning the `Shake256State`.
+#[inline(never)]
+pub(crate) fn shake256_66_squeeze_only<const BLOCKS: usize>(
+    rhop: &[u8; 64],
+    nonce: u16,
+    out: &mut [u8],
+) {
+    debug_assert_eq!(out.len(), BLOCKS * SHAKE256_RATE);
+    let mut st = Shake256State::new();
+    for i in 0..8 {
+        let base = 8 * i;
+        st.s[i] = u64::from_le_bytes([
+            rhop[base],
+            rhop[base + 1],
+            rhop[base + 2],
+            rhop[base + 3],
+            rhop[base + 4],
+            rhop[base + 5],
+            rhop[base + 6],
+            rhop[base + 7],
+        ]);
+    }
+    st.s[8] = (nonce as u64) | (0x1Fu64 << 16);
+    st.s[SHAKE256_RATE / 8 - 1] = 1u64 << 63;
+    for b in 0..BLOCKS {
+        keccak_f1600_x1_noinline(&mut st.s);
+        store_block_words::<SHAKE256_RATE>(
+            &st.s,
+            &mut out[b * SHAKE256_RATE..(b + 1) * SHAKE256_RATE],
+        );
+    }
+    #[cfg(feature = "zeroize")]
+    {
+        st.s.zeroize();
+        // Overwrite any spilled scalar GPR slots inside `keccak_f1600_x1_noinline`'s frame.
+        keccak_f1600_x1_noinline(core::hint::black_box(&mut st.s));
+        st.s.zeroize();
+    }
+}
+
 /// Absorb a 66-byte seed (`rhop || nonce_le`) into SHAKE256 and squeeze `BLOCKS` full blocks.
 #[inline]
 pub(crate) fn shake256_66_squeeze_blocks<const BLOCKS: usize>(
@@ -479,10 +534,18 @@ pub(crate) fn shake256_66_squeeze_blocks<const BLOCKS: usize>(
 ) -> Shake256State {
     debug_assert_eq!(out.len(), BLOCKS * SHAKE256_RATE);
     let mut st = Shake256State::new();
-    for (dst, chunk) in st.s[..8].iter_mut().zip(rhop.chunks_exact(8)) {
-        let mut buf = [0u8; 8];
-        buf.copy_from_slice(chunk);
-        *dst = u64::from_le_bytes(buf);
+    for i in 0..8 {
+        let base = 8 * i;
+        st.s[i] = u64::from_le_bytes([
+            rhop[base],
+            rhop[base + 1],
+            rhop[base + 2],
+            rhop[base + 3],
+            rhop[base + 4],
+            rhop[base + 5],
+            rhop[base + 6],
+            rhop[base + 7],
+        ]);
     }
     st.s[8] = (nonce as u64) | (0x1Fu64 << 16);
     st.s[SHAKE256_RATE / 8 - 1] = 1u64 << 63;

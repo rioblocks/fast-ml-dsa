@@ -1,3 +1,4 @@
+* text=auto eol=lf
 *.priv text eol=lf
 *.pub text eol=lf
 # Checksummed upstream files: never convert line endings, keep out of diffs and language stats.

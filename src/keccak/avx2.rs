@@ -81,27 +81,44 @@ unsafe fn store_word_x4<const BUF_LEN: usize>(
     debug_assert!(active <= 4 && outs.len() >= active && off + 8 <= BUF_LEN);
     // SAFETY: Caller has enabled `avx2` and guarantees `outs.len() >= active` and `off + 8 <= BUF_LEN`.
     unsafe {
+        let lo = _mm256_castsi256_si128(w);
+        let hi = _mm256_extracti128_si256::<1>(w);
         if active == 4 {
-            outs[0].as_mut_ptr().add(off).cast::<u64>().write_unaligned((_mm256_extract_epi64::<0>(w) as u64).to_le());
-            outs[1].as_mut_ptr().add(off).cast::<u64>().write_unaligned((_mm256_extract_epi64::<1>(w) as u64).to_le());
-            outs[2].as_mut_ptr().add(off).cast::<u64>().write_unaligned((_mm256_extract_epi64::<2>(w) as u64).to_le());
-            outs[3].as_mut_ptr().add(off).cast::<u64>().write_unaligned((_mm256_extract_epi64::<3>(w) as u64).to_le());
+            outs[0].as_mut_ptr().add(off).cast::<u64>().write_unaligned((_mm_cvtsi128_si64(lo) as u64).to_le());
+            outs[1].as_mut_ptr().add(off).cast::<u64>().write_unaligned((_mm_extract_epi64::<1>(lo) as u64).to_le());
+            outs[2].as_mut_ptr().add(off).cast::<u64>().write_unaligned((_mm_cvtsi128_si64(hi) as u64).to_le());
+            outs[3].as_mut_ptr().add(off).cast::<u64>().write_unaligned((_mm_extract_epi64::<1>(hi) as u64).to_le());
         } else {
             if active >= 1 {
-                outs[0].as_mut_ptr().add(off).cast::<u64>().write_unaligned((_mm256_extract_epi64::<0>(w) as u64).to_le());
+                outs[0].as_mut_ptr().add(off).cast::<u64>().write_unaligned((_mm_cvtsi128_si64(lo) as u64).to_le());
             }
             if active >= 2 {
-                outs[1].as_mut_ptr().add(off).cast::<u64>().write_unaligned((_mm256_extract_epi64::<1>(w) as u64).to_le());
+                outs[1].as_mut_ptr().add(off).cast::<u64>().write_unaligned((_mm_extract_epi64::<1>(lo) as u64).to_le());
             }
             if active >= 3 {
-                outs[2].as_mut_ptr().add(off).cast::<u64>().write_unaligned((_mm256_extract_epi64::<2>(w) as u64).to_le());
+                outs[2].as_mut_ptr().add(off).cast::<u64>().write_unaligned((_mm_cvtsi128_si64(hi) as u64).to_le());
             }
         }
     }
 }
 
+#[cfg(feature = "zeroize")]
+#[inline(always)]
+unsafe fn zeroize_ymm_state(state: &mut [__m256i; 25]) {
+    // SAFETY: `state` is a valid mutable reference to 25 `__m256i` values.
+    // `write_volatile` + compiler fence prevents dead-store elimination.
+    unsafe {
+        let z = _mm256_setzero_si256();
+        for x in state.iter_mut() {
+            core::ptr::write_volatile(x, z);
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// 4-way parallel Keccak-f\[1600\] permutation on 4 independent 25-lane states transposed
 /// into `[__m256i; 25]`.
+#[inline(never)]
 #[target_feature(enable = "avx2")]
 pub(crate) unsafe fn keccak_f1600_x4(state: &mut [__m256i; 25]) {
     // SAFETY: Function requires `avx2`. `state` is a valid mutable array of 25 `__m256i` lanes.
@@ -300,6 +317,33 @@ pub(crate) unsafe fn shake128_34_x4_5blk(
     }
 }
 
+#[inline(never)]
+#[target_feature(enable = "avx2")]
+unsafe fn store_shake256_block_x4<const BUF_LEN: usize>(
+    st: &[__m256i; 25],
+    outs: &mut [[u8; BUF_LEN]],
+    base: usize,
+    active: usize,
+    last_words: &mut [u64; 4],
+) {
+    // SAFETY: Caller guarantees AVX2, `active <= 4`, `outs.len() >= active`,
+    // and `base + SHAKE256_RATE <= BUF_LEN`.
+    unsafe {
+        transpose_store_4x4(st[0], st[1], st[2], st[3], outs, base, active);
+        transpose_store_4x4(st[4], st[5], st[6], st[7], outs, base + 32, active);
+        transpose_store_4x4(st[8], st[9], st[10], st[11], outs, base + 64, active);
+        transpose_store_4x4(st[12], st[13], st[14], st[15], outs, base + 96, active);
+        _mm256_storeu_si256(last_words.as_mut_ptr().cast(), st[16]);
+        for lane in 0..active {
+            outs[lane]
+                .as_mut_ptr()
+                .add(base + 128)
+                .cast::<u64>()
+                .write_unaligned(last_words[lane].to_le());
+        }
+    }
+}
+
 /// Absorb 4 × 66-byte SHAKE256 seeds (`rhop || nonce_le`) and squeeze `BLOCKS` blocks directly
 /// into `outs[0..active]` via in-register 4x4 AVX2 transpose (zero stack bounce).
 ///
@@ -330,24 +374,20 @@ pub(crate) unsafe fn shake256_66_x4_blocks<const BLOCKS: usize, const BUF_LEN: u
         );
         st[SHAKE256_RATE / 8 - 1] = _mm256_set1_epi64x((1u64 << 63) as i64);
 
+        let mut last_words = [0u64; 4];
         for b in 0..BLOCKS {
             keccak_f1600_x4(&mut st);
-            let base = b * SHAKE256_RATE;
-            transpose_store_4x4(st[0], st[1], st[2], st[3], outs, base, active);
-            transpose_store_4x4(st[4], st[5], st[6], st[7], outs, base + 32, active);
-            transpose_store_4x4(st[8], st[9], st[10], st[11], outs, base + 64, active);
-            transpose_store_4x4(st[12], st[13], st[14], st[15], outs, base + 96, active);
-            store_word_x4(st[16], outs, base + 128, active);
+            store_shake256_block_x4(&st, outs, b * SHAKE256_RATE, active, &mut last_words);
         }
         #[cfg(feature = "zeroize")]
         {
             use zeroize::Zeroize;
-            // SAFETY: `st` is an initialized array of 25 `__m256i` values (800 contiguous bytes).
-            let bytes = core::slice::from_raw_parts_mut(
-                st.as_mut_ptr().cast::<u8>(),
-                core::mem::size_of_val(&st),
-            );
-            bytes.zeroize();
+            zeroize_ymm_state(&mut st);
+            last_words.zeroize();
+            // Overwrite spilled YMM register slots inside `keccak_f1600_x4`'s frame
+            // (25 state lanes exceed x86-64's 16 YMM registers at every opt-level).
+            keccak_f1600_x4(core::hint::black_box(&mut st));
+            zeroize_ymm_state(&mut st);
         }
     }
 }

@@ -70,6 +70,7 @@ unsafe fn store_lanes<const W: usize, const BUF_LEN: usize>(
 }
 
 /// 2-way parallel Keccak-f\[1600\] (24 rounds, 2-round unrolled to eliminate state copies).
+#[inline(never)]
 #[target_feature(enable = "neon")]
 pub(crate) unsafe fn keccak_f1600_x2(state: &mut [uint64x2_t; 25]) {
     // SAFETY: NEON is enabled; all array indices are constants in 0..25.
@@ -328,6 +329,12 @@ pub(crate) unsafe fn shake256_66_x2_blocks<const BLOCKS: usize, const BUF_LEN: u
         {
             use zeroize::Zeroize;
             let z = vdupq_n_u64(0);
+            for w in &mut st {
+                core::ptr::write_volatile(w, z);
+            }
+            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+            // Overwrite any spilled NEON slots inside `keccak_f1600_x2`'s frame.
+            keccak_f1600_x2(core::hint::black_box(&mut st));
             for w in &mut st {
                 core::ptr::write_volatile(w, z);
             }
