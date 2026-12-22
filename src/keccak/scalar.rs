@@ -265,10 +265,18 @@ impl<const RATE: usize> Default for ShakeState<RATE> {
 #[inline(always)]
 fn xor_block_words<const RATE: usize>(s: &mut [u64; 25], block: &[u8]) {
     let words = RATE / 8;
-    for (dst, chunk) in s[..words].iter_mut().zip(block.chunks_exact(8)) {
-        let mut buf = [0u8; 8];
-        buf.copy_from_slice(chunk);
-        *dst ^= u64::from_le_bytes(buf);
+    for w in 0..words {
+        let base = w * 8;
+        s[w] ^= u64::from_le_bytes([
+            block[base],
+            block[base + 1],
+            block[base + 2],
+            block[base + 3],
+            block[base + 4],
+            block[base + 5],
+            block[base + 6],
+            block[base + 7],
+        ]);
     }
 }
 
@@ -313,9 +321,16 @@ impl<const RATE: usize> ShakeState<RATE> {
                 off += 1;
             }
             while off + 8 <= take {
-                let mut buf = [0u8; 8];
-                buf.copy_from_slice(&rest[off..off + 8]);
-                self.s[p / 8] ^= u64::from_le_bytes(buf);
+                self.s[p / 8] ^= u64::from_le_bytes([
+                    rest[off],
+                    rest[off + 1],
+                    rest[off + 2],
+                    rest[off + 3],
+                    rest[off + 4],
+                    rest[off + 5],
+                    rest[off + 6],
+                    rest[off + 7],
+                ]);
                 p += 8;
                 off += 8;
             }
@@ -342,15 +357,23 @@ impl<const RATE: usize> ShakeState<RATE> {
 
         // Remainder (word-wise + tail bytes).
         if !data.is_empty() {
-            let mut iter = data.chunks_exact(8);
+            let mut off = 0usize;
             let mut w = 0usize;
-            for chunk in &mut iter {
-                let mut buf = [0u8; 8];
-                buf.copy_from_slice(chunk);
-                self.s[w] ^= u64::from_le_bytes(buf);
+            while off + 8 <= data.len() {
+                self.s[w] ^= u64::from_le_bytes([
+                    data[off],
+                    data[off + 1],
+                    data[off + 2],
+                    data[off + 3],
+                    data[off + 4],
+                    data[off + 5],
+                    data[off + 6],
+                    data[off + 7],
+                ]);
+                off += 8;
                 w += 1;
             }
-            let tail = iter.remainder();
+            let tail = &data[off..];
             if !tail.is_empty() {
                 let mut word = 0u64;
                 for (j, &b) in tail.iter().enumerate() {
@@ -385,7 +408,15 @@ impl<const RATE: usize> ShakeState<RATE> {
                 off += 1;
             }
             while off + 8 <= take {
-                head[off..off + 8].copy_from_slice(&self.s[p / 8].to_le_bytes());
+                let b = self.s[p / 8].to_le_bytes();
+                head[off] = b[0];
+                head[off + 1] = b[1];
+                head[off + 2] = b[2];
+                head[off + 3] = b[3];
+                head[off + 4] = b[4];
+                head[off + 5] = b[5];
+                head[off + 6] = b[6];
+                head[off + 7] = b[7];
                 p += 8;
                 off += 8;
             }
@@ -418,16 +449,27 @@ impl<const RATE: usize> ShakeState<RATE> {
                 keccak_f1600_x1(&mut self.s);
                 self.pos = 0;
             }
-            let mut iter = out.chunks_exact_mut(8);
+            let mut off = 0usize;
             let mut w = 0usize;
-            for chunk in &mut iter {
-                chunk.copy_from_slice(&self.s[w].to_le_bytes());
+            while off + 8 <= out.len() {
+                let b = self.s[w].to_le_bytes();
+                out[off] = b[0];
+                out[off + 1] = b[1];
+                out[off + 2] = b[2];
+                out[off + 3] = b[3];
+                out[off + 4] = b[4];
+                out[off + 5] = b[5];
+                out[off + 6] = b[6];
+                out[off + 7] = b[7];
+                off += 8;
                 w += 1;
             }
-            let rem = iter.into_remainder();
+            let rem = &mut out[off..];
             if !rem.is_empty() {
                 let bytes = self.s[w].to_le_bytes();
-                rem.copy_from_slice(&bytes[..rem.len()]);
+                for (dst, &src) in rem.iter_mut().zip(bytes.iter()) {
+                    *dst = src;
+                }
             }
             self.pos = out.len();
         }
@@ -460,10 +502,18 @@ pub(crate) fn shake128_34_squeeze_blocks<const BLOCKS: usize>(
 ) -> Shake128State {
     debug_assert_eq!(out.len(), BLOCKS * SHAKE128_RATE);
     let mut st = Shake128State::new();
-    for (dst, chunk) in st.s[..4].iter_mut().zip(rho.chunks_exact(8)) {
-        let mut buf = [0u8; 8];
-        buf.copy_from_slice(chunk);
-        *dst = u64::from_le_bytes(buf);
+    for i in 0..4 {
+        let base = 8 * i;
+        st.s[i] = u64::from_le_bytes([
+            rho[base],
+            rho[base + 1],
+            rho[base + 2],
+            rho[base + 3],
+            rho[base + 4],
+            rho[base + 5],
+            rho[base + 6],
+            rho[base + 7],
+        ]);
     }
     st.s[4] = (s as u64) | ((r as u64) << 8) | (0x1Fu64 << 16);
     st.s[SHAKE128_RATE / 8 - 1] = 1u64 << 63;

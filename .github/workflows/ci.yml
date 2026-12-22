@@ -99,6 +99,27 @@ jobs:
           echo "Auditing $asm_file"
           awk '/^[[:space:]]+(div|idiv)(b|w|l|q)?[[:space:]]/ { print; found=1 } END { if (found) exit 1; print "OK: 0 div/idiv instructions" }' "$asm_file"
 
+      - name: Audit release rlib objects for 0 div/idiv instructions (default and no-default-features)
+        if: matrix.extra_checks
+        run: |
+          for mode in default nodef; do
+            dir="target/rlib-audit-$mode"
+            if [ "$mode" = "default" ]; then
+              cargo build --locked --lib --release --target-dir "$dir"
+            else
+              cargo build --locked --lib --release --no-default-features --target-dir "$dir"
+            fi
+            rlib="$(find "$dir/release" -name 'libfast_ml_dsa*.rlib' -printf '%T@ %p\n' | sort -nr | head -n 1 | cut -d' ' -f2-)"
+            [ -n "$rlib" ] || { echo "ERROR: no libfast_ml_dsa*.rlib found under $dir/release"; exit 1; }
+            echo "Auditing $rlib ($mode)"
+            objdump -d "$rlib" | awk -v mode="$mode" '
+              /\t(div|idiv)(b|w|l|q)?([[:space:]]|$)/ { print; found=1 }
+              END {
+                if (found) { print "ERROR: div/idiv found in release rlib (" mode ")"; exit 1 }
+                print "OK: 0 div/idiv instructions in release rlib (" mode ")"
+              }'
+          done
+
       # LLVM can turn a sign mask into a jump on the secret, depending on the opt-level.
       - name: Check scalar decompose_88 and decompose_32 for secret-dependent branches
         if: matrix.extra_checks
