@@ -263,3 +263,123 @@ pub(crate) fn sample_in_ball(c_tilde: &[u8], tau: usize, c: &mut Poly) {
         signs >>= 1;
     }
 }
+
+#[cfg(test)]
+mod fallback_tests {
+    use super::*;
+    use shake::{ExtendableOutput, Shake128, Shake256, Update, XofReader};
+    extern crate std;
+    use std::{vec, vec::Vec};
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E3779B97F4A7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+            z ^ (z >> 31)
+        }
+        fn fill(&mut self, b: &mut [u8]) {
+            for x in b.iter_mut() {
+                *x = self.next() as u8;
+            }
+        }
+    }
+
+    fn ref_ntt_coeffs(stream: &[u8]) -> Vec<i32> {
+        stream
+            .chunks_exact(3)
+            .filter_map(|c| {
+                let v = (c[0] as i32) | ((c[1] as i32) << 8) | (((c[2] & 0x7f) as i32) << 16);
+                (v < 8380417).then_some(v)
+            })
+            .collect()
+    }
+
+    fn ref_eta_coeffs(stream: &[u8], eta: usize) -> Vec<i32> {
+        let mut v = Vec::new();
+        for &b in stream {
+            for nib in [b & 15, b >> 4] {
+                if eta == 2 && nib < 15 {
+                    v.push(2 - (nib % 5) as i32);
+                } else if eta == 4 && nib < 9 {
+                    v.push(4 - nib as i32);
+                }
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn ntt_fallback_matches_reference_stream() {
+        let mut rng = Rng(0xA11CE);
+        for it in 0..3000 {
+            let mut rho = [0u8; 32];
+            rng.fill(&mut rho);
+            let (s, r) = (rng.next() as u8, rng.next() as u8);
+            let mut h = Shake128::default();
+            h.update(&rho);
+            h.update(&[s, r]);
+            let mut stream = vec![0u8; 840 + 168 * 12];
+            h.finalize_xof().read(&mut stream);
+            let tail = ref_ntt_coeffs(&stream[840..]);
+            let filled = match it % 5 {
+                0 => 0,
+                1 => 255,
+                2 => 256 - 56,
+                3 => 256 - 57,
+                _ => (rng.next() % 256) as usize,
+            };
+            let mut out = Poly([-7; 256]);
+            rej_ntt_poly_fallback(&rho, s, r, &mut out, filled);
+            assert!(out.0[..filled].iter().all(|&x| x == -7));
+            assert_eq!(&out.0[filled..], &tail[..256 - filled], "it={it} filled={filled}");
+            // The natural ExpandA path agrees with the reference stream too.
+            if it < 50 {
+                let mut a = [Poly([0; 256]); 30];
+                expand_a_into::<crate::param::MlDsa65>(&rho, &mut a);
+                for (idx, p) in a.iter().enumerate() {
+                    let (rr, ss) = ((idx / 5) as u8, (idx % 5) as u8);
+                    let mut h = Shake128::default();
+                    h.update(&rho);
+                    h.update(&[ss, rr]);
+                    let mut st = vec![0u8; 840 * 2];
+                    h.finalize_xof().read(&mut st);
+                    assert_eq!(&p.0[..], &ref_ntt_coeffs(&st)[..256]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_fallback_matches_reference_stream() {
+        let mut rng = Rng(0xB0B);
+        for it in 0..6000 {
+            let mut rhop = [0u8; 64];
+            rng.fill(&mut rhop);
+            let nonce = rng.next() as u16;
+            let mut h = Shake256::default();
+            h.update(&rhop);
+            h.update(&nonce.to_le_bytes());
+            let mut stream = vec![0u8; 136 * 12];
+            h.finalize_xof().read(&mut stream);
+            let filled = match it % 4 {
+                0 => 0,
+                1 => 255,
+                _ => (rng.next() % 256) as usize,
+            };
+            let mut out = Poly([99; 256]);
+            rej_bounded_poly_fallback::<1, 136>(&rhop, nonce, 2, &mut out, filled);
+            let tail = ref_eta_coeffs(&stream[136..], 2);
+            assert!(out.0[..filled].iter().all(|&x| x == 99));
+            assert_eq!(&out.0[filled..], &tail[..256 - filled], "eta2 it={it} filled={filled}");
+
+            let mut out = Poly([99; 256]);
+            rej_bounded_poly_fallback::<2, 272>(&rhop, nonce, 4, &mut out, filled);
+            let tail = ref_eta_coeffs(&stream[272..], 4);
+            assert!(out.0[..filled].iter().all(|&x| x == 99));
+            assert_eq!(&out.0[filled..], &tail[..256 - filled], "eta4 it={it} filled={filled}");
+        }
+    }
+}
