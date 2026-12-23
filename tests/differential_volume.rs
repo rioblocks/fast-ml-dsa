@@ -3,8 +3,8 @@
 //! Random seeds, message lengths (0..4096) and context lengths (0..=255) per parameter set,
 //! ML-DSA-65 seeds that force the `eta = 4` `ExpandS` fallback (third SHAKE256 block), and
 //! exhaustive single-bit signature flips. `FAST_ML_DSA_VOLUME=<n>` sets the number of keys
-//! per parameter set (default 500 in release builds, 24 in debug builds); the fallback-seed
-//! scan covers `300 * n` seeds.
+//! per parameter set (default 500 in x86-64 release builds, 100 in release builds for other
+//! targets, 25 in debug builds); the fallback-seed scan covers `300 * n` seeds.
 #![allow(deprecated)] // `to_expanded` and the upstream expanded-key APIs are compared on purpose.
 
 use fast_ml_dsa::{B32, Keypair, MlDsa44, MlDsa65, MlDsa87, Seed, Signature, SigningKey, VerifyingKey};
@@ -30,7 +30,14 @@ fn n(default: usize) -> usize {
     std::env::var("FAST_ML_DSA_VOLUME")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(if cfg!(debug_assertions) { default / 20 } else { default })
+        .unwrap_or(if cfg!(debug_assertions) {
+            default / 20
+        } else if cfg!(target_arch = "x86_64") {
+            default
+        } else {
+            // Other targets usually run under emulation in CI (qemu-aarch64).
+            default / 5
+        })
 }
 
 macro_rules! one_case {
@@ -181,8 +188,15 @@ macro_rules! bitflips {
                 let (vk_bytes, sig) = one_case!($fp, $mp, $lc, seed, msg, ctx, [7u8; 32], k);
                 let vk = VerifyingKey::<$fp>::decode(&vk_bytes);
                 let mut accepted = 0usize;
-                // Every bit in release builds; a sparse, odd stride in (slow) debug builds.
-                let stride = if cfg!(debug_assertions) { 97 } else { 1 };
+                // Every bit in x86-64 release builds (or when `FAST_ML_DSA_VOLUME` is set); a sparse, odd
+                // stride in debug builds and on targets that CI runs under emulation.
+                let stride = if cfg!(debug_assertions) {
+                    97
+                } else if cfg!(target_arch = "x86_64") || std::env::var_os("FAST_ML_DSA_VOLUME").is_some() {
+                    1
+                } else {
+                    7
+                };
                 for bit in (0..sig.len() * 8).step_by(stride) {
                     let mut s = sig.clone();
                     s[bit / 8] ^= 1 << (bit % 8);
