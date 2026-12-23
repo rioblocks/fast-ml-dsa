@@ -200,6 +200,9 @@ pub(crate) fn finalize_shake_to_b64(s: Shake256) -> B64 {
     B64::from(out)
 }
 
+#[cfg(all(test, feature = "simd", target_arch = "x86_64"))]
+mod simd_differential_tests;
+
 #[cfg(test)]
 mod unit_tests {
     use super::*;
